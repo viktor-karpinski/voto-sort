@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="857" height="934" viewBox="0 0 857 934">
+<style>text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:14px;white-space:pre;fill:#a0a09c}.b{font-weight:700}</style>
+<rect width="857" height="934" rx="10" fill="#111111"/>
+<rect x="0.5" y="0.5" width="856" height="933" rx="10" fill="none" stroke="#262424"/>
+<circle cx="20" cy="18" r="5.5" fill="#262424"/><circle cx="38" cy="18" r="5.5" fill="#262424"/><circle cx="56" cy="18" r="5.5" fill="#262424"/>
+<text x="428.5" y="22" text-anchor="middle" style="font-size:12px;fill:#5c5c59">voto-sort</text>
+<text x="20" y="52" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">◆ How should it be sorted?</tspan></text>
+<text x="20" y="70" xml:space="preserve"><tspan>  </tspan><tspan fill="#303432">────────────────────────────────────────────────────────────────</tspan></text>
+<text x="20" y="88" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea">Sort by</tspan><tspan> </tspan><tspan fill="#757570">·</tspan><tspan> </tspan><tspan fill="#7dc98f" class="b">By event</tspan></text>
+<text x="20" y="106" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea">Extras</tspan><tspan> </tspan><tspan fill="#757570">·</tspan><tspan> </tspan><tspan fill="#7dc98f" class="b">Screenshots in their own folder, Set exact duplicates aside</tspan></text>
+<text x="20" y="124" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea">File names</tspan><tspan> </tspan><tspan fill="#757570">·</tspan><tspan> </tspan><tspan fill="#7dc98f" class="b">2023-05-14 183207 IMG_1234.jpeg</tspan></text>
+<text x="20" y="142" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> Planned 85 files in 2 events</tspan></text>
+<text x="20" y="178" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">◆ The new layout</tspan></text>
+<text x="20" y="196" xml:space="preserve"><tspan>  </tspan><tspan fill="#303432">────────────────────────────────────────────────────────────────</tspan></text>
+<text x="20" y="214" xml:space="preserve"><tspan>    </tspan><tspan fill="#ededea" class="b">Dad Phone/</tspan></text>
+<text x="20" y="232" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2018/</tspan><tspan>              </tspan><tspan fill="#ededea">8</tspan></text>
+<text x="20" y="250" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2019/</tspan><tspan>              </tspan><tspan fill="#ededea">9</tspan></text>
+<text x="20" y="268" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2020/</tspan><tspan>              </tspan><tspan fill="#ededea">9</tspan></text>
+<text x="20" y="286" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2021/</tspan><tspan>              </tspan><tspan fill="#ededea">9</tspan></text>
+<text x="20" y="304" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2022/</tspan><tspan>              </tspan><tspan fill="#ededea">5</tspan></text>
+<text x="20" y="322" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2023/</tspan><tspan>              </tspan><tspan fill="#ededea">19</tspan><tspan fill="#a0a09c">  in 1 folder</tspan></text>
+<text x="20" y="340" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">2024/</tspan><tspan>              </tspan><tspan fill="#ededea">13</tspan><tspan fill="#a0a09c">  in 1 folder</tspan></text>
+<text x="20" y="358" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">Duplicates/</tspan><tspan>        </tspan><tspan fill="#ededea">1</tspan></text>
+<text x="20" y="376" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">├─ </tspan><tspan fill="#7dc98f">Screenshots/</tspan><tspan>       </tspan><tspan fill="#ededea">6</tspan><tspan fill="#a0a09c">  in 2 folders</tspan></text>
+<text x="20" y="394" xml:space="preserve"><tspan>    </tspan><tspan fill="#303432">└─ </tspan><tspan fill="#7dc98f">unknown-date/</tspan><tspan>      </tspan><tspan fill="#ededea">6</tspan></text>
+<text x="20" y="412" xml:space="preserve"><tspan>    </tspan><tspan fill="#a0a09c">· 2023/2023-07-02 to 07-04 Lisbon, Portugal/</tspan></text>
+<text x="20" y="430" xml:space="preserve"><tspan>    </tspan><tspan fill="#a0a09c">· 2024/2024-12-31 to 2025-01-01 Berlin, Germany/</tspan></text>
+<text x="20" y="466" xml:space="preserve"><tspan>    </tspan><tspan fill="#a0a09c">IMG_1001.jpeg</tspan><tspan>  </tspan><tspan fill="#4cc07c" class="b">→</tspan><tspan>  </tspan><tspan fill="#ededea">2018/2018-04-10 140000 IMG_1001.jpeg</tspan></text>
+<text x="20" y="484" xml:space="preserve"><tspan>    </tspan><tspan fill="#a0a09c">IMG_1029.jpeg</tspan><tspan>  </tspan><tspan fill="#4cc07c" class="b">→</tspan><tspan>  </tspan><tspan fill="#ededea">2021/2021-04-16 100000 IMG_1029.jpeg</tspan></text>
+<text x="20" y="502" xml:space="preserve"><tspan>    </tspan><tspan fill="#a0a09c">IMG_1056.jpeg</tspan><tspan>  </tspan><tspan fill="#4cc07c" class="b">→</tspan><tspan>  </tspan><tspan fill="#ededea">2023/2023-07-02 to 07-04 Lisbon, Portugal/2023-07-04 143000 IMG_1056.jpeg</tspan></text>
+<text x="20" y="538" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea">Ready?</tspan><tspan> </tspan><tspan fill="#757570">·</tspan><tspan> </tspan><tspan fill="#7dc98f" class="b">Start with a small test batch</tspan></text>
+<text x="20" y="574" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">◆ Sorting</tspan></text>
+<text x="20" y="592" xml:space="preserve"><tspan>  </tspan><tspan fill="#303432">────────────────────────────────────────────────────────────────</tspan></text>
+<text x="20" y="610" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea" class="b">Test: 2022        </tspan><tspan>  </tspan><tspan fill="#7dc98f">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</tspan><tspan>  </tspan><tspan fill="#ededea" class="b">100%</tspan><tspan>  </tspan><tspan fill="#a0a09c">5 moved</tspan></text>
+<text x="20" y="628" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> 5 files moved into 2022/ · opened in Finder</tspan></text>
+<text x="20" y="646" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea">How does it look?</tspan><tspan> </tspan><tspan fill="#757570">·</tspan><tspan> </tspan><tspan fill="#7dc98f" class="b">Looks good, sort the rest</tspan></text>
+<text x="20" y="664" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea" class="b">Sorting           </tspan><tspan>  </tspan><tspan fill="#7dc98f">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</tspan><tspan>  </tspan><tspan fill="#ededea" class="b">100%</tspan><tspan>  </tspan><tspan fill="#a0a09c">80 moved</tspan></text>
+<text x="20" y="700" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">◆ Finishing</tspan></text>
+<text x="20" y="718" xml:space="preserve"><tspan>  </tspan><tspan fill="#303432">────────────────────────────────────────────────────────────────</tspan></text>
+<text x="20" y="736" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea" class="b">Setting dates     </tspan><tspan>  </tspan><tspan fill="#7dc98f">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</tspan><tspan>  </tspan><tspan fill="#ededea" class="b">100%</tspan><tspan>  </tspan><tspan fill="#a0a09c">79 files dated</tspan></text>
+<text x="20" y="754" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea">Check every file against its fingerprint?</tspan><tspan> </tspan><tspan fill="#757570">·</tspan><tspan> </tspan><tspan fill="#7dc98f" class="b">Yes</tspan></text>
+<text x="20" y="772" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> </tspan><tspan fill="#ededea" class="b">Verifying         </tspan><tspan>  </tspan><tspan fill="#7dc98f">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</tspan><tspan>  </tspan><tspan fill="#ededea" class="b">100%</tspan><tspan>  </tspan><tspan fill="#a0a09c">85/85 identical</tspan></text>
+<text x="20" y="790" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">✔</tspan><tspan> Drive is healthy</tspan></text>
+<text x="20" y="826" xml:space="preserve"><tspan>  </tspan><tspan fill="#7dc98f">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</tspan></text>
+<text x="20" y="844" xml:space="preserve"><tspan>  </tspan><tspan fill="#4cc07c" class="b">  ✦  All sorted</tspan></text>
+<text x="20" y="862" xml:space="preserve"><tspan>     </tspan><tspan fill="#ededea" class="b">85</tspan><tspan> </tspan><tspan fill="#a0a09c">files into</tspan><tspan> </tspan><tspan fill="#ededea" class="b">11</tspan><tspan> </tspan><tspan fill="#a0a09c">folders in</tspan><tspan> </tspan><tspan fill="#ededea" class="b">8s</tspan><tspan fill="#a0a09c"> · every file verified</tspan></text>
+<text x="20" y="880" xml:space="preserve"><tspan>     </tspan><tspan fill="#a0a09c">Changed your mind?</tspan><tspan> </tspan><tspan fill="#7dc98f">voto-sort undo &quot;~/voto-sort-runs/Dad_Phone-20261207-195442&quot;</tspan></text>
+<text x="20" y="898" xml:space="preserve"><tspan>  </tspan><tspan fill="#7dc98f">━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━</tspan></text>
+</svg>
