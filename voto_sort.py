@@ -967,10 +967,11 @@ def _health_other(folder, mnt, dev, fs, repair, label):
         _save_check_time(drive_key, time.time() - spin.t0)
         spin.finish(True, 'Drive is healthy')
         return Health('ok', text=text)
-    # Linux marks a FAT drive 'dirty' while it is mounted, so a check of a mounted drive
-    # always mentions it: that alone is not a problem.
+    # Linux marks a FAT drive 'dirty' while it is mounted, and updates its free-space count
+    # only when it is unmounted. A check of a mounted drive always mentions both: not problems.
     noise = re.compile(r'^\s*$|^fsck|^exfatprogs|^Checking|^Reading|^Starting|^/dev/|files?,|clusters|'
-                       r'^Leaving|dirty bit|not properly unmounted|data may be corrupt|^\s*\d+\) ', re.I)
+                       r'^Leaving|dirty bit|not properly unmounted|data may be corrupt|^\s*\d+\) |'
+                       r'free cluster summary|auto-correcting|^\s*\*\*\*', re.I)
     issues = [l.strip() for l in lines if not noise.search(l)][-20:]
     if LINUX and proc.returncode == 1 and not issues:
         _save_check_time(drive_key, time.time() - spin.t0)

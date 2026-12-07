@@ -12,14 +12,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ['3.9', '3.13']
-        exclude:
-          - os: macos-latest   # no Python 3.9 for Apple Silicon runners; macOS's own is 3.9
-            python: '3.9'
+        include:
+          - { os: ubuntu-24.04,   python: '3.9' }   # newer Ubuntu images have no 3.9
+          - { os: ubuntu-latest,  python: '3.13' }
+          - { os: windows-latest, python: '3.9' }
+          - { os: windows-latest, python: '3.13' }
+          - { os: macos-latest,   python: '3.13' }  # macOS's own Python is 3.9: tested by hand
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Starts
@@ -33,8 +34,8 @@ jobs:
     name: ubuntu · on a FAT32 drive
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Make and mount a FAT32 drive image
@@ -53,9 +54,16 @@ jobs:
         run: |
           mkdir -p "/mnt/vototest/Phone"
           cp tests/test_voto_sort.py "/mnt/vototest/Phone/x.jpg"
-          python voto_sort.py scan /mnt/vototest/Phone | tee out.txt
-          grep -Eq "Skipping the drive check|Drive is healthy" out.txt
+          python voto_sort.py scan /mnt/vototest/Phone > out.txt 2>&1 || true
+          cat out.txt
+          grep -Eq "Skipping the drive check|Drive is healthy" out.txt \
+            || { echo "::error title=drive check (no admin)::$(tr '\n' ' ' < out.txt | cut -c1-900)"; exit 1; }
       - name: Drive check with admin rights
         run: |
-          sudo "$(which python)" voto_sort.py scan /mnt/vototest/Phone | tee out.txt
-          grep -q "Drive is healthy" out.txt
+          sync
+          DEV=$(findmnt -n -o SOURCE /mnt/vototest)
+          sudo fsck.fat -n "$DEV" > fsck.txt 2>&1 || true
+          sudo "$(which python)" voto_sort.py scan /mnt/vototest/Phone > out.txt 2>&1 || true
+          cat fsck.txt out.txt
+          grep -q "Drive is healthy" out.txt \
+            || { echo "::error title=drive check (admin)::fsck said: $(tr '\n' ' ' < fsck.txt | cut -c1-500) | voto-sort said: $(tr '\n' ' ' < out.txt | cut -c1-500)"; exit 1; }
