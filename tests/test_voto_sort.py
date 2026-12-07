@@ -209,6 +209,19 @@ class Libraries(unittest.TestCase):
 
 
 class Pieces(unittest.TestCase):
+    def test_mounted_fat_marks_are_not_problems(self):
+        import voto_sort as v
+        out = ['fsck.fat 4.2 (2021-01-31)', 'There are differences between boot sector and its backup.',
+               'This is mostly harmless. Differences: (offset:original/backup)', '  65:01/00',
+               '  Not automatically fixing this.',
+               'Dirty bit is set. Fs was not properly unmounted and some data may be corrupt.',
+               ' Automatically removing dirty bit.', 'Leaving filesystem unchanged.',
+               '/dev/loop0: 3 files, 25/129022 clusters']
+        self.assertEqual(v.fsck_issues(out), [])
+        broken = out[:4] + ['  71:4e/41'] + out[4:] + ['/DCIM/IMG_1.JPG', '  Has a large number of bad entries.']
+        self.assertIn('71:4e/41', v.fsck_issues(broken))
+        self.assertIn('/DCIM/IMG_1.JPG', v.fsck_issues(broken))
+
     def test_never_overwrites(self):
         import voto_sort as v
         with tempfile.TemporaryDirectory() as d:

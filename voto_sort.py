@@ -935,6 +935,39 @@ def _check_cmd(mnt, dev, fs):
     return [shutil.which(tool) or '/sbin/' + tool, check, dev], by_hand, repair, ''
 
 
+# Linux marks a mounted FAT drive as 'in use' (the dirty bit, and byte 65 of the FAT32 boot
+# sector, 37 on FAT16, which then differs from its backup copy), and updates the free-space
+# count only when the drive is unmounted. Checking a mounted drive always reports these.
+# They are not damage, so they are left out. Anything else is reported.
+_FSCK_NOISE = re.compile(r'^\s*$|^fsck|^exfatprogs|^Checking|^Reading|^Starting|^/dev/|files?,|clusters|'
+                         r'^Leaving|dirty bit|not properly unmounted|data may be corrupt|^\s*\d+\) |'
+                         r'free cluster summary|auto-correcting|^\s*\*\*\*', re.I)
+_BOOT_DIFF = re.compile(r'^\s*(\d+):([0-9a-f]{2})/([0-9a-f]{2})\s*$', re.I)
+
+
+def fsck_issues(lines):
+    """The lines of a Linux disk check that point at real problems."""
+    out, k = [], 0
+    while k < len(lines):
+        line = lines[k]
+        if 'differences between boot sector and its backup' in line:
+            j, diffs = k + 1, []
+            while j < len(lines) and not _BOOT_DIFF.match(lines[j]) and j < k + 4:
+                j += 1
+            while j < len(lines) and _BOOT_DIFF.match(lines[j]):
+                diffs.append(int(_BOOT_DIFF.match(lines[j]).group(1)))
+                j += 1
+            if diffs and set(diffs) <= {37, 65}:  # only the 'in use' mark
+                k = j
+                while k < len(lines) and 'Not automatically fixing' in lines[k]:
+                    k += 1
+                continue
+        if not _FSCK_NOISE.search(line):
+            out.append(line.strip())
+        k += 1
+    return out[-20:]
+
+
 def _health_other(folder, mnt, dev, fs, repair, label):
     cmd, by_hand, fix_by_hand, why = _check_cmd(mnt, dev, fs)
     if repair:  # never repair automatically here: show the command instead
@@ -967,12 +1000,7 @@ def _health_other(folder, mnt, dev, fs, repair, label):
         _save_check_time(drive_key, time.time() - spin.t0)
         spin.finish(True, 'Drive is healthy')
         return Health('ok', text=text)
-    # Linux marks a FAT drive 'dirty' while it is mounted, and updates its free-space count
-    # only when it is unmounted. A check of a mounted drive always mentions both: not problems.
-    noise = re.compile(r'^\s*$|^fsck|^exfatprogs|^Checking|^Reading|^Starting|^/dev/|files?,|clusters|'
-                       r'^Leaving|dirty bit|not properly unmounted|data may be corrupt|^\s*\d+\) |'
-                       r'free cluster summary|auto-correcting|^\s*\*\*\*', re.I)
-    issues = [l.strip() for l in lines if not noise.search(l)][-20:]
+    issues = fsck_issues(lines)
     if LINUX and proc.returncode == 1 and not issues:
         _save_check_time(drive_key, time.time() - spin.t0)
         spin.finish(True, 'Drive is healthy')
