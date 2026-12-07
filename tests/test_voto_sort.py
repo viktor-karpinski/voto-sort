@@ -5,6 +5,7 @@ Runs on macOS, Linux and Windows with only the Python standard library:
 """
 import datetime as dt
 import hashlib
+import json
 import os
 import struct
 import subprocess
@@ -154,7 +155,6 @@ class Dump:
             return list(csv.DictReader(f))
 
     def edit_meta(self, run, **changes):
-        import json
         path = os.path.join(run, 'run.json')
         with open(path, encoding='utf-8') as f:
             meta = json.load(f)
@@ -164,6 +164,7 @@ class Dump:
                 meta.pop(k)
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(meta, f)
+        return meta
 
     def the_run(self):
         runs = os.path.join(self.home, 'voto-sort-runs')
@@ -281,6 +282,67 @@ class Recovery(Dump, unittest.TestCase):
         self.run_tool('undo', run)
         self.assertEqual({n: sha(os.path.join(self.photos, n)) for n in self.listing()}, self.before)
 
+    def test_a_resumed_sort_goes_on_past_a_changed_file(self):
+        """Stopped after part of it; then one unsorted photo is deleted. The rest still gets sorted."""
+        self.run_tool('scan', self.photos, '--no-health')
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year')
+        self.run_tool('apply', run, '--allow-battery', '--only', '2019')
+        rest = [r for r in self.plan_rows(run) if not r['dst'].startswith('2019/')]
+        os.remove(os.path.join(self.photos, rest[0]['src']))
+        out = self.run_tool('apply', run, '--allow-battery')
+        self.assertIn('left out', out)
+        self.assertIn('All moved', out)
+        self.assertIn('not checked', self.run_tool('verify', run, '--no-health'))
+        self.run_tool('undo', run)
+        self.assertEqual(set(self.listing()), set(self.before) - {rest[0]['src']})
+
+    def test_dates_and_check_do_not_outlive_more_moves(self):
+        self.run_tool('scan', self.photos, '--no-health')
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year')
+        self.run_tool('apply', run, '--allow-battery', '--only', '2019')
+        self.run_tool('dates', run)
+        self.run_tool('verify', run, '--no-health')
+        self.run_tool('apply', run, '--allow-battery')
+        meta = self.edit_meta(run)
+        self.assertNotIn('dates_done', meta)
+        self.assertNotIn('verified', meta)
+
+    def test_apply_explains_instead_of_crashing(self):
+        self.run_tool('scan', self.photos, '--no-health')
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year')
+        self.assertIn('no folder called 2091', self.run_tool('apply', run, '--allow-battery', '--only', '2091', code=1))
+        write(os.path.join(self.photos, '2020'), 'a file where a folder has to go')
+        out = self.run_tool('apply', run, '--allow-battery', code=1)
+        self.assertIn('there is a file called 2020', out)
+        self.assertNotIn('Traceback', out)
+        os.remove(os.path.join(self.photos, '2020'))
+        if os.name != 'nt' and os.geteuid() != 0 and not os.environ.get('VOTO_TEST_DIR'):
+            # a locked card: the folder cannot be written to (FAT ignores chmod: tested by hand there)
+            os.chmod(self.photos, 0o555)
+            try:
+                out = self.run_tool('apply', run, '--allow-battery', code=1)
+            finally:
+                os.chmod(self.photos, 0o755)
+            self.assertIn('cannot be written to', out)
+        self.assertEqual({n: sha(os.path.join(self.photos, n)) for n in self.listing()}, self.before)
+
+    def test_a_move_cut_off_at_the_very_end_is_not_forgotten(self):
+        """Undo stopped while putting back its last file: undo again must still finish the job."""
+        run = self.sorted_run()
+        rows = self.plan_rows(run)
+        with open(os.path.join(run, 'journal.log'), 'a', encoding='utf-8') as j:
+            for r in rows:
+                os.rename(os.path.join(self.photos, r['dst']), os.path.join(self.photos, r['src']))
+                j.write(f'UNDO-START {r["id"]}\n' + ('' if r is rows[-1] else f'UNDO-DONE {r["id"]}\n'))
+        out = self.run_tool('undo', run)
+        self.assertNotIn('Nothing to undo', out)
+        self.assertEqual({n: sha(os.path.join(self.photos, n)) for n in self.listing()}, self.before)
+        self.assertEqual(sorted(n for n in os.listdir(self.photos) if not n.startswith('._')),
+                         sorted(self.listing()))  # no folders, no .voto-sort left
+
     def test_a_different_drive_at_the_same_place_is_refused(self):
         """Camera cards often share their name and folders. Undo must not run on the wrong one."""
         run = self.sorted_run()
@@ -327,7 +389,6 @@ class Recovery(Dump, unittest.TestCase):
         if os.environ.get('VOTO_TEST_DIR'):
             self.skipTest('photos are on a test drive')
         self.run_tool('scan', self.photos, '--no-health')
-        import json
         with open(os.path.join(self.the_run(), 'run.json'), encoding='utf-8') as f:
             self.assertEqual(json.load(f)['drive_id'], '')
 
@@ -338,6 +399,24 @@ class Recovery(Dump, unittest.TestCase):
         self.assertTrue(v.unfinished({}, plan, 10))                      # dates never set
         self.assertFalse(v.unfinished({'dates_done': 1}, plan, 10))      # done, check skipped
         self.assertFalse(v.unfinished({}, plan, 0))                      # nothing moved
+        self.assertFalse(v.unfinished({'undone': 1}, plan, 4))           # an undo left files: not a sort
+        self.assertTrue(v.undo_unfinished({'undone': 1}, 4))
+        self.assertFalse(v.undo_unfinished({'undone': 1, 'undo_kept': 1}, 4))
+        self.assertFalse(v.undo_unfinished({'undone': 1}, 0))
+        self.assertFalse(v.undo_unfinished({}, 4))
+
+    def test_an_undo_that_left_files_is_not_a_sort_to_continue(self):
+        run = self.sorted_run()
+        gone = self.files_now()['2019/2019-03-01 120000 IMG_1000.JPG']
+        os.rename(gone, gone + '.renamed')
+        self.run_tool('undo', run, code=1)
+        meta = self.edit_meta(run)
+        self.assertTrue(meta.get('undone'))
+        self.assertIn('undone', self.run_tool('runs'))
+        os.rename(gone + '.renamed', gone)
+        self.run_tool('apply', run, '--allow-battery')  # sorting again on purpose clears it
+        meta = self.edit_meta(run)
+        self.assertNotIn('undone', meta)
 
     def test_fat32_limit_counts_files_already_there(self):
         import voto_sort as v
@@ -440,11 +519,16 @@ class Pieces(unittest.TestCase):
         import voto_sort as v
         meta = {'folder': '/Volumes/NO NAME/DCIM', 'mountpoint': '/Volumes/NO NAME', 'drive_id': 'CARD-A'}
         with unittest.mock.patch.object(v, 'drive_id', lambda m: 'CARD-B'):
-            self.assertFalse(v.same_place(meta, '/Volumes/NO NAME/DCIM', '/Volumes/NO NAME', []))
+            self.assertFalse(v.same_place(meta, '/Volumes/NO NAME/DCIM', '/Volumes/NO NAME', [], 'R'))
         with unittest.mock.patch.object(v, 'drive_id', lambda m: 'CARD-A'):
-            self.assertTrue(v.same_place(meta, '/Volumes/NO NAME 1/DCIM', '/Volumes/NO NAME 1', []))
+            self.assertTrue(v.same_place(meta, '/Volumes/NO NAME 1/DCIM', '/Volumes/NO NAME 1', [], 'R'))
+        with unittest.mock.patch.object(v, 'drive_id', lambda m: ''):  # the system does not say
+            with unittest.mock.patch.object(v, 'has_side_copy', lambda f, r: False):
+                self.assertFalse(v.same_place(meta, '/Volumes/NO NAME/DCIM', '/Volumes/NO NAME', [], 'R'))
+            with unittest.mock.patch.object(v, 'has_side_copy', lambda f, r: True):
+                self.assertTrue(v.same_place(meta, '/Volumes/NO NAME/DCIM', '/Volumes/NO NAME', [], 'R'))
         old = dict(meta, drive_id='')  # own disk, or a run from before 2.1: the path decides
-        self.assertTrue(v.same_place(old, '/Volumes/NO NAME/DCIM', '/Volumes/NO NAME', []))
+        self.assertTrue(v.same_place(old, '/Volumes/NO NAME/DCIM', '/Volumes/NO NAME', [], 'R'))
 
     def test_fat_entries_for_names_that_are_not_text(self):
         import voto_sort as v
@@ -565,17 +649,19 @@ class Pieces(unittest.TestCase):
                 os.makedirs(os.path.join(a, 'DCIM', '.voto-sort', 'R1'))
                 self.assertEqual(v.find_folder('/runs/R1', legacy), os.path.join(a, 'DCIM'))
 
-    def test_a_different_file_with_the_same_name_is_not_taken_for_ours(self):
+    def test_a_file_changed_mid_move_does_not_block_the_run(self):
+        """Cut off mid-move, and the one name there has another size (edited): settle it, don't stop."""
         import voto_sort as v
         with tempfile.TemporaryDirectory() as d:
-            write(os.path.join(d, 'IMG_1.JPG'), 'another card, another photo')
+            write(os.path.join(d, 'IMG_1.JPG'), 'edited after the scan')
             j = os.path.join(d, 'journal.log')
             write(j, 'START 1\n')
             plan = [{'id': '1', 'src': 'IMG_1.JPG', 'dst': '2020/IMG_1.JPG', 'size': '5'}]
-            with self.assertRaises(v.Problem):
-                v.reconcile(d, plan, j)
-            plan[0]['size'] = str(os.path.getsize(os.path.join(d, 'IMG_1.JPG')))
-            self.assertEqual(v.reconcile(d, plan, j), {'1': 'home'})
+            self.assertEqual(v.reconcile(d, plan, j), {'1': 'home'})   # the rename never happened
+            os.makedirs(os.path.join(d, '2020'))
+            os.rename(os.path.join(d, 'IMG_1.JPG'), os.path.join(d, '2020', 'IMG_1.JPG'))
+            write(j, 'START 1\n')
+            self.assertEqual(v.reconcile(d, plan, j), {'1': 'moved'})  # it was moved, then edited
 
     def test_volume_of(self):
         import voto_sort as v

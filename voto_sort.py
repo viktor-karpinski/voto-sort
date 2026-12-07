@@ -292,6 +292,11 @@ def plural(n, word, many=None):
     return f'{n:,} {word if n == 1 else (many or word + "s")}'
 
 
+def verb(n, one, many):
+    """'is' or 'are', 'was' or 'were': to go with plural(n, ...)."""
+    return one if n == 1 else many
+
+
 LOGO = [
     '██╗   ██╗ ██████╗ ████████╗ ██████╗ ',
     '██║   ██║██╔═══██╗╚══██╔══╝██╔═══██╗',
@@ -1461,7 +1466,7 @@ def write_csv(path, fields, rows):
 
 
 def journal_state(path):
-    """Replay the log -> {id: 'moved' | 'start' | 'undo-start' | 'home'}."""
+    """Replay the log -> {id: 'moved' | 'start' | 'undo-start' | 'home' | 'skipped'}."""
     state = {}
     if not os.path.exists(path):
         return state
@@ -1472,7 +1477,7 @@ def journal_state(path):
                 continue
             ev, i = parts[0], parts[1]
             state[i] = {'START': 'start', 'DONE': 'moved', 'UNDO-START': 'undo-start',
-                        'UNDO-DONE': 'home'}.get(ev, state.get(i, 'home'))
+                        'UNDO-DONE': 'home', 'SKIP': 'skipped'}.get(ev, state.get(i, 'home'))
     return state
 
 
@@ -1502,7 +1507,7 @@ def reconcile(folder, plan, jpath):
                 listing[d] = set()
         return n in listing[d] or os.path.lexists(os.path.join(folder, rel))
 
-    fixes, back_home, forward, lost, both = [], 0, 0, [], []
+    fixes, back_home, forward, lost, both, changed = [], 0, 0, [], [], []
     for i, s in state.items():
         r = byid.get(i)
         if r is None:
@@ -1518,6 +1523,8 @@ def reconcile(folder, plan, jpath):
                 fixes.append(f'DONE {i} found at its new place')
                 forward += 1
             continue
+        if s == 'skipped':  # left out on purpose: see apply_moves
+            continue
         se, de = os.path.lexists(src), os.path.lexists(dst)
         if de and not se and same_file(dst, r):
             fixes.append(f'DONE {i} recovered')
@@ -1529,9 +1536,12 @@ def reconcile(folder, plan, jpath):
         elif se and de:  # both names there: leave both, never overwrite
             fixes.append(f'DONE {i} both names there')
             both.append(r['src'])
-        else:  # a file of another size: not ours
-            raise Problem(f'cannot tell where file #{i} is: a different file has its name.\n'
-                          f'    {src}\n    {dst}\n  Nothing more was changed. Is this the right drive?')
+        elif se:  # only the old name, but the file changed size (edited?): the rename never happened
+            fixes.append(f'UNDO-DONE {i} recovered, changed since the scan')
+            changed.append(r['src'])
+        else:  # only the new name, changed size: it was moved, then changed
+            fixes.append(f'DONE {i} recovered, changed since the scan')
+            changed.append(r['dst'])
     if fixes:
         with open_journal(jpath) as fh:
             for line in fixes:
@@ -1540,14 +1550,20 @@ def reconcile(folder, plan, jpath):
         note(f'{plural(back_home + forward, "move")} had not reached the drive before it was unplugged '
              f'(or the {COMPUTER} stopped). Those files are taken as they are on the drive now.')
     if lost:
-        warn(f'{plural(len(lost), "file")} were being moved when the drive went away and are under '
+        warn(f'{plural(len(lost), "file")} {verb(len(lost), "was", "were")} being moved when the drive went away and '
+             f'{verb(len(lost), "is", "are")} under '
              'neither name now. A drive check can often find them again:')
         for n in lost[:8]:
             note('· ' + n)
     if both:
-        warn(f'{plural(len(both), "file")} are on the drive under both the old and the new name. '
+        warn(f'{plural(len(both), "file")} {verb(len(both), "is", "are")} on the drive under both the old and the new name. '
              'Both are left as they are:')
         for n in both[:8]:
+            note('· ' + n)
+    if changed:
+        warn(f'{plural(len(changed), "file")} changed size since the scan (edited?). '
+             f'Taken as {verb(len(changed), "it is", "they are")}:')
+        for n in changed[:8]:
             note('· ' + n)
     return journal_state(jpath)
 
@@ -1639,9 +1655,12 @@ def readable_runs():
 
 
 def run_progress(run):
+    """(meta, plan, moved). Files left out of the sort are not in plan. A move that was cut off
+    counts as moved: there is something to settle (the next command does, see reconcile)."""
     _, p, meta, plan = load_run(run)
     state = journal_state(p['journal'])
-    moved = sum(1 for r in plan if state.get(r['id']) == 'moved')
+    plan = [r for r in plan if state.get(r['id']) != 'skipped']
+    moved = sum(1 for r in plan if state.get(r['id']) in ('moved', 'start', 'undo-start'))
     return meta, plan, moved
 
 
@@ -1781,7 +1800,7 @@ def show_summary(s):
         bits.append(f'{st("●", FOREST)} ' + ' · '.join(m for m, _ in s['models'].most_common(3)))
     say('    ' + '   '.join(bits))
     if s['unreadable']:
-        warn(f'{plural(len(s["unreadable"]), "file")} could not be read. They stay where they are:')
+        warn(f'{plural(len(s["unreadable"]), "file")} could not be read and will stay where {verb(len(s["unreadable"]), "it is", "they are")}:')
         for n in s['unreadable'][:8]:
             note(n)
 
@@ -2072,27 +2091,58 @@ def apply_moves(run, only=None, label='Sorting'):
     if meta.get('refuse'):
         raise Problem(f'folders {", ".join(meta["refuse"])} would be too full for this drive. Plan again by month.')
     keep_awake()
+    if only and not any(r['dst'].split('/')[0] == only for r in plan):
+        raise Problem(f'the plan has no folder called {only}. Nothing was changed.')
     state = reconcile(folder, plan, p['journal'])
     todo = [r for r in plan if state.get(r['id'], 'home') == 'home'
             and (not only or r['dst'].split('/')[0] == only)]
     if not todo:
-        return 0, sum(1 for r in plan if state.get(r['id']) != 'moved')
+        return 0, sum(1 for r in plan if state.get(r['id']) not in ('moved', 'skipped'))
+    if not os.access(folder, os.W_OK):
+        raise Problem(f'{folder} cannot be written to. Is the drive locked (the switch on the side '
+                      'of an SD card) or full? Nothing was changed.')
 
+    # Before the first move a problem means "scan again". Once files were moved, one file that is
+    # gone or changed must not block the rest: it is left out, logged and reported.
+    resuming = any(s != 'home' for s in state.values())
     spin = Spinner('Double-checking every file before moving')
+    skip = []
     for k, r in enumerate(todo):
         src, dst = os.path.join(folder, r['src']), os.path.join(folder, r['dst'])
+        why = ''
         if not os.path.isfile(src):
+            why = f'{r["src"]} is gone since the scan'
+        elif os.path.getsize(src) != int(r['size']):
+            why = f'{r["src"]} changed since the scan'
+        elif os.path.lexists(dst):
+            why = f'{r["dst"]} already exists'
+        if why and not resuming:
             spin.finish(False, 'Stopped before moving anything')
-            raise Problem(f'{r["src"]} is gone since the scan. Nothing was changed. Scan again.')
-        if os.path.getsize(src) != int(r['size']):
-            spin.finish(False, 'Stopped before moving anything')
-            raise Problem(f'{r["src"]} changed since the scan. Nothing was changed. Scan again.')
-        if os.path.lexists(dst):
-            spin.finish(False, 'Stopped before moving anything')
-            raise Problem(f'{r["dst"]} already exists. Nothing was changed.')
+            raise Problem(f'{why}. Nothing was changed. Scan again.')
+        if why:
+            skip.append((r, why))
         if k % 200 == 0:
             spin.tick(f'{k:,}/{len(todo):,}')
     spin.finish(None, '')  # all fine: nothing to say
+    if skip:
+        with open_journal(p['journal']) as j:
+            for r, why in skip:
+                fsync_append(j, f'SKIP {r["id"]} {why}')
+        warn(f'{plural(len(skip), "file")} left out ({verb(len(skip), "it", "they")} changed since the sort started):')
+        for r, why in skip[:8]:
+            note('· ' + why)
+        left_out = {id(r) for r, _ in skip}
+        todo = [r for r in todo if id(r) not in left_out]
+        if not todo:
+            return 0, 0
+
+    for sub in {os.path.dirname(r['dst']) for r in todo}:  # a file where a folder has to go
+        d = sub
+        while d:
+            if os.path.lexists(os.path.join(folder, d)) and not os.path.isdir(os.path.join(folder, d)):
+                raise Problem(f'there is a file called {d}, so the folder {d}/ cannot be made. '
+                              'Rename that file and run voto-sort again. Nothing was changed.')
+            d = os.path.dirname(d)
 
     # Note which folders this run makes, before making them: undo removes only those.
     # (Runs from before 2.1 that already moved files did not note them; undo then falls back.)
@@ -2106,6 +2156,9 @@ def apply_moves(run, only=None, label='Sorting'):
                     made.add(d)
                 d = os.path.dirname(d)
         meta['made_dirs'] = sorted(made)
+        save_meta(run, meta)
+    # sorting (again): an earlier undo, dates and check no longer cover every file
+    if [meta.pop(k) for k in ('undone', 'undo_kept', 'dates_done', 'verified') if k in meta]:
         save_meta(run, meta)
     side = os.path.join(folder, SIDE, os.path.basename(run))
     os.makedirs(side, exist_ok=True)
@@ -2157,7 +2210,7 @@ def apply_moves(run, only=None, label='Sorting'):
         raise Problem(f'paused safely after {moved:,} moves. Run voto-sort again to continue.')
     bar.finish(f'{moved:,} moved')
     final = journal_state(p['journal'])
-    return moved, sum(1 for r in plan if final.get(r['id']) != 'moved')
+    return moved, sum(1 for r in plan if final.get(r['id']) not in ('moved', 'skipped'))
 
 
 def set_dates(run):
@@ -2197,6 +2250,8 @@ def verify(run, health=True):
     folder = check_folder_ready(run, meta)
     keep_awake()
     state = reconcile(folder, plan, p['journal'])
+    skipped = [r for r in plan if state.get(r['id']) == 'skipped']  # changed by someone else: not ours to check
+    plan = [r for r in plan if state.get(r['id']) != 'skipped']
     total = sum(int(r['size']) for r in plan)
     bar = Bar('Verifying', total, unit='bytes')
     bad_files, done = [], 0
@@ -2222,6 +2277,9 @@ def verify(run, health=True):
     if waiting and waiting < len(plan):
         note(f'{plural(waiting, "file")} not sorted yet (still at the old name). '
              f'To finish: voto-sort apply "{run}"')
+    if skipped:
+        note(f'{plural(len(skipped), "file")} left out of the sort because {verb(len(skipped), "it", "they")} '
+             'changed after it started: not checked.')
     h = health_check(folder) if health else Health('skipped')
     meta['health_after'] = h.status
     if not bad_files:  # every file is identical; the drive check result is kept on its own
@@ -2249,6 +2307,11 @@ def undo(run):
     run, p, meta, plan = load_run(run)
     folder = check_folder_ready(run, meta)
     keep_awake()
+    # From here on, files still sorted are an undo to finish (or files it had to leave), never
+    # a sort to continue. Noted first, so it holds even if the drive is unplugged halfway.
+    meta['undone'] = time.time()
+    meta.pop('undo_kept', None)
+    save_meta(run, meta)
     state = reconcile(folder, plan, p['journal'])
     back = [r for r in plan if state.get(r['id']) == 'moved'][::-1]
     bar = Bar('Putting back', len(back))
@@ -2294,11 +2357,11 @@ def undo(run):
     finally:
         signal.signal(signal.SIGINT, old)
         sync()
-    bar.finish(f'{n:,} back where they were')
+    bar.finish(f'{n:,} back where {verb(n, "it was", "they were")}')
     if undated:
-        warn(f'{plural(undated, "file")} are back, but their old dates could not be set.')
+        warn(f'{plural(undated, "file")} {verb(undated, "is", "are")} back, but the old dates could not be set.')
     if left:
-        warn(f'{plural(len(left), "file")} could not be put back, so they stay as they are:')
+        warn(f'{plural(len(left), "file")} could not be put back and will stay as {verb(len(left), "it is", "they are")}:')
         for line in left[:10]:
             note('· ' + line)
         if len(left) > 10:
@@ -2313,20 +2376,30 @@ def undo(run):
             while d:
                 made.add(d)
                 d = os.path.dirname(d)
+    kept = []  # a folder the system will not let go of (Windows: Thumbs.db in use) is only reported
     for sub in sorted(made, key=lambda d: d.count('/'), reverse=True):
         d = os.path.join(folder, sub)
-        if os.path.isdir(d) and only_junk(d):
-            remove_tree(d)
+        try:
+            if os.path.isdir(d) and only_junk(d):
+                remove_tree(d)
+        except OSError:
+            kept.append(sub)
     if not left:  # the run's copy inside the folder is no longer needed
         for side in (SIDE,) + OLD_SIDES:
             top = os.path.join(folder, side)
             copy = os.path.join(top, os.path.basename(run))
-            if os.path.isdir(copy):
-                remove_tree(copy)
-            if os.path.isdir(top) and only_junk(top):
-                remove_tree(top)
+            try:
+                if os.path.isdir(copy):
+                    remove_tree(copy)
+                if os.path.isdir(top) and only_junk(top):
+                    remove_tree(top)
+            except OSError:
+                kept.append(side)
         if 'made_dirs' in meta:
-            meta['made_dirs'] = []
+            meta['made_dirs'] = sorted(set(kept) & set(made))
+    if kept:
+        note(f'{plural(len(kept), "empty folder")} could not be removed: '
+             + ', '.join(kept[:5]) + (' …' if len(kept) > 5 else ''))
     sync()
     meta.pop('dates_done', None)
     meta.pop('verified', None)
@@ -2550,7 +2623,7 @@ def finish_run(run, t0):
     say()
 
 
-def same_place(meta, folder, mnt, here_id):
+def same_place(meta, folder, mnt, here_id, run):
     """Was this run made on this folder, on this very drive? Also when the drive is now mounted
     under another name. Another card with the same name and folders is not a match."""
     if not meta.get('drive_id') or not meta.get('mountpoint'):  # own disk, or runs from before 2.1
@@ -2559,13 +2632,23 @@ def same_place(meta, folder, mnt, here_id):
         return False
     if not here_id:
         here_id.append(drive_id(mnt))
-    return here_id[0] in (meta['drive_id'], '')  # '': the system did not say; check_folder_ready decides
+    if here_id[0] == '':  # the system did not say: only the drive the run was made on has its copy
+        return has_side_copy(folder, run)
+    return here_id[0] == meta['drive_id']
 
 
 def unfinished(meta, plan, moved):
     """Moving stopped partway, or everything moved but the dates were never set.
-    (Skipping the final check does not count: the sort itself is complete.)"""
+    (Skipping the final check does not count: the sort itself is complete.
+    Neither does a run that was undone: see undo_unfinished.)"""
+    if meta.get('undone'):
+        return False
     return 0 < moved < len(plan) or (moved == len(plan) and not meta.get('dates_done'))
+
+
+def undo_unfinished(meta, moved):
+    """An undo stopped halfway, or had to leave files, and nobody said to leave them."""
+    return bool(meta.get('undone')) and moved > 0 and not meta.get('undo_kept')
 
 
 def wizard(folder=None):
@@ -2595,7 +2678,7 @@ def wizard(folder=None):
             meta, plan, moved = run_progress(run)
         except Exception:
             continue
-        if not plan or not same_place(meta, folder, mnt, here_id):
+        if not plan or not same_place(meta, folder, mnt, here_id, run):
             continue
         if unfinished(meta, plan, moved):
             section('Unfinished sorting found')
@@ -2615,6 +2698,23 @@ def wizard(folder=None):
                 apply_moves(run)
             finish_run(run, t0)
             return
+        if undo_unfinished(meta, moved):
+            section('Unfinished undo found')
+            say(f'    {st(plural(moved, "file"), WHITE, bold=True)} '
+                f'{st("from an earlier run on", GREY)} {st(time.strftime("%d %b %H:%M", time.localtime(meta["created"])), WHITE)} '
+                f'{st("not put back yet", GREY)}')
+            c = choose('What now?', [
+                {'label': 'Try the undo again', 'desc': 'recommended'},
+                {'label': 'Leave them as they are', 'desc': 'and sort what is here'},
+                {'label': 'Stop'}])
+            if c == 2:
+                raise Quit
+            if c == 0:
+                if not undo(run):
+                    ok('Everything from that run is back where it was.')
+                return
+            meta['undo_kept'] = time.time()
+            save_meta(run, meta)
         break
 
     media, other, subdirs = list_media(folder)
@@ -2776,6 +2876,9 @@ def cmd_status(a):
     say(f'  {st(meta["folder"], WHITE, bold=True)}  {st(str(meta.get("options", "")), GREY)}')
     for top, (n, m) in by.items():
         say(f'    {top:<22} {m:>7,}/{n:,} moved')
+    skipped = sum(1 for s in state.values() if s == 'skipped')
+    if skipped:
+        note(f'{plural(skipped, "file")} left out: changed after the sort started.')
     loose = [i for i, s in state.items() if s in ('start', 'undo-start')]
     if loose:
         warn(f'{len(loose)} move(s) were in progress when a run stopped; the next command settles them.')
@@ -2790,8 +2893,11 @@ def cmd_runs(a):
         ok('No runs yet.')
         return
     for r, meta, plan, moved in runs:
-        state = 'verified' if meta.get('verified') else ('moved' if plan and moved == len(plan) else
-                                                         f'{moved:,}/{len(plan):,} moved' if plan else 'scanned')
+        if meta.get('undone'):
+            state = f'undone · {moved:,} not put back' if moved else 'undone'
+        else:
+            state = ('verified' if meta.get('verified') else 'moved' if plan and moved == len(plan)
+                     else f'{moved:,}/{len(plan):,} moved' if plan else 'scanned')
         say(f'  {st(os.path.basename(r), WHITE, bold=True)}  {st(state, CYAN)}  {st(meta["folder"], GREY)}')
         note(r)
 
@@ -2851,6 +2957,13 @@ def main(argv=None):
     except Problem as e:
         say()
         bad(st(str(e), WHITE))
+        return 1
+    except OSError as e:  # the drive went away, is locked or full, ...: a plain message, not a traceback
+        say()
+        where = f' ({e.filename})' if getattr(e, 'filename', None) else ''
+        bad(st(f'stopped: {e.strerror or e}{where}.', WHITE))
+        note('Every move so far is logged. Fix the cause (is the drive plugged in, unlocked, not full?), '
+             'then run the same command again to continue, or undo.')
         return 1
     except (Quit, KeyboardInterrupt, EOFError):
         cursor(True)
