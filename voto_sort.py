@@ -1381,9 +1381,27 @@ def reconcile(folder, plan, jpath):
     return journal_state(jpath)
 
 
+# Apps that keep their own record of where each photo is. Moving files inside breaks them.
+LIBRARIES = {'.photoslibrary': 'Photos library', '.photolibrary': 'iPhoto library',
+             '.migratedphotolibrary': 'iPhoto library', '.aplibrary': 'Aperture library',
+             '.lrlibrary': 'Lightroom library', '.lrdata': 'Lightroom data folder',
+             '.cocatalog': 'Capture One catalog', '.cocatalogdb': 'Capture One catalog'}
+
+
+def refuse_libraries(folder):
+    """Stop if the folder is (inside) an app's photo library. Nothing is touched."""
+    path = os.path.realpath(folder)
+    for part in path.replace('\\', '/').split('/'):
+        for ext, what in LIBRARIES.items():
+            if part.lower().endswith(ext):
+                raise Problem(f'this folder is inside a {what} ({part}). Moving files there would break it. '
+                              f'Export the photos to a normal folder and sort that.')
+
+
 def check_folder_ready(folder, meta):
     if not os.path.isdir(folder):
         raise Problem(f'{folder} is not there. Is the drive plugged in?')
+    refuse_libraries(folder)
     if volume_of(folder)[0] != meta['mountpoint']:
         raise Problem('the folder is no longer on the same drive as when it was scanned.')
 
@@ -1431,6 +1449,7 @@ def list_media(folder):
 def scan(folder, health=None):
     """Read every photo/video once: fingerprint + date + kind + camera + location. Read-only."""
     folder = os.path.abspath(folder)
+    refuse_libraries(folder)
     mnt, dev, fs = volume_of(folder)
     media, other, subdirs = list_media(folder)
     if not media:
@@ -2216,6 +2235,7 @@ def wizard(folder=None):
     folder = os.path.abspath(os.path.expanduser(folder))
     if not os.path.isdir(folder):
         raise Problem(f'{folder} is not a folder.')
+    refuse_libraries(folder)
     mnt, dev, fs = volume_of(folder)
     du = shutil.disk_usage(folder)
     say()
@@ -2316,6 +2336,7 @@ def wizard(folder=None):
 def cmd_scan(a):
     banner()
     folder = os.path.abspath(os.path.expanduser(a.folder))
+    refuse_libraries(folder)
     health = 'skipped'
     if not a.no_health:
         h = health_check(folder)

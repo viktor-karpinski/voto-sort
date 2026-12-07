@@ -193,6 +193,21 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(set(self.listing()), set(self.before))
 
 
+class Libraries(unittest.TestCase):
+    def test_refuses_photo_libraries(self):
+        with tempfile.TemporaryDirectory() as d:
+            inside = os.path.join(d, 'Photos Library.photoslibrary', 'originals', 'A')
+            os.makedirs(inside)
+            jpeg(os.path.join(inside, 'IMG_1.JPG'), dt.datetime(2020, 1, 1))
+            env = dict(os.environ, HOME=d, USERPROFILE=d, NO_COLOR='1', PYTHONIOENCODING='utf-8')
+            r = subprocess.run([sys.executable, TOOL, 'scan', inside, '--no-health'], env=env,
+                               capture_output=True, text=True, encoding='utf-8', stdin=subprocess.DEVNULL)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn('Photos library', r.stdout + r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, 'voto-sort-runs')))  # nothing was started
+            self.assertEqual(os.listdir(inside), ['IMG_1.JPG'])
+
+
 class Pieces(unittest.TestCase):
     def test_never_overwrites(self):
         import voto_sort as v
