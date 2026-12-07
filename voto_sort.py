@@ -525,6 +525,7 @@ class Spinner:
         self.live = Live() if T.tty_out else None
         self.status = ''
         self.hint = ''
+        self.est = 0  # expected seconds: when set, a bar fills over that time
         cursor(False)
         if not self.live:
             say(f'  {label} ...')
@@ -533,7 +534,16 @@ class Spinner:
         if status is not None:
             self.status = status
         self.k += 1
-        if self.live:
+        if self.live and self.est:
+            s = st(SPIN[self.k % len(SPIN)], ACCENT, bold=True)
+            el = time.time() - self.t0
+            frac = min(el / self.est, 0.99)
+            left = self.est - el
+            tail = f'about {fmt_dur(left)} left' if left >= 2 else 'almost done'
+            self.live.draw([f'  {s} {st(self.label.ljust(18), WHITE, bold=True)}  {Bar._bar(None, frac, 34)}  '
+                            f'{st(f"{frac * 100:3.0f}%", WHITE, bold=True)}  {st(tail, GREY)}'
+                            + (f'  {st("·", DARK)}  {st(self.hint, DARK)}' if self.hint else '')])
+        elif self.live:
             s = st(SPIN[self.k % len(SPIN)], ACCENT, bold=True)
             self.live.draw([f'  {s} {st(self.label, WHITE, bold=True)}'
                             + (f'  {st("·", DARK)}  {st(self.status, GREY)}' if self.status else '')
@@ -681,14 +691,51 @@ def _friendly_issue(line):
     return line.replace('Warning: ', '').strip()
 
 
+CHECK_TIMES = os.path.join(CACHE_HOME, 'check-times.json')
+
+
+def _check_key(mnt):
+    """Identify a drive by name and size, to remember how long its check takes."""
+    try:
+        v = os.statvfs(mnt)
+        size = v.f_blocks * v.f_frsize
+    except OSError:
+        size = 0
+    return f'{os.path.basename(mnt)}|{size}', size
+
+
+def _check_times():
+    try:
+        with open(CHECK_TIMES) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_check_time(key, secs):
+    times = _check_times()
+    times[key] = round(secs, 1)
+    try:
+        os.makedirs(CACHE_HOME, exist_ok=True)
+        with open(CHECK_TIMES + '.tmp', 'w') as f:
+            json.dump(times, f, indent=1)
+        os.replace(CHECK_TIMES + '.tmp', CHECK_TIMES)
+    except OSError:
+        pass
+
+
 def health_check(folder, repair=False, label=None):
     """Run macOS's disk check (or repair) with a live spinner."""
     mnt, dev, fs = volume_of(folder)
     if is_internal(mnt):
         return Health('internal')
     cmd = ['diskutil', 'repairVolume' if repair else 'verifyVolume', mnt]
-    spin = Spinner(label or ('Repairing the drive' if repair else 'Checking drive health'))
-    spin.hint = 'a big drive takes a few minutes · don\'t unplug it'
+    drive_key, size = _check_key(mnt)
+    spin = Spinner(label or ('Repairing the drive' if repair else 'Checking drive'))
+    # macOS gives no progress, so the bar fills over the time this drive took last time
+    # (first time: a guess from its size, about 70s per TB on FAT32)
+    spin.est = _check_times().get(drive_key) or max(5.0, size / 1e12 * 70)
+    spin.hint = "don't unplug it"
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     q = queue.Queue()
     threading.Thread(target=lambda: [q.put(l) for l in proc.stdout] and None, daemon=True).start()
@@ -726,6 +773,8 @@ def health_check(folder, repair=False, label=None):
         good = proc.returncode == 0
         spin.finish(good, f'Repaired {plural(len(fixed), "problem")}' if good else 'Repair did not finish')
         return Health('repaired' if good else 'failed', fixed, text)
+    if not repair and (proc.returncode == 0 or issues):
+        _save_check_time(drive_key, time.time() - spin.t0)
     if proc.returncode == 0 and not issues:
         spin.finish(True, 'Drive is healthy')
         return Health('ok', text=text)
