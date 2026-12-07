@@ -61,7 +61,11 @@ try:
 except ImportError:  # optional: the built-in reader below handles JPEG, HEIC, PNG, TIFF
     Image = None
 
-VERSION = '2.0'
+VERSION = '2.1'
+try:
+    START_CWD = os.getcwd()  # where the Terminal was when voto-sort started
+except OSError:
+    START_CWD = ''
 RUNS_HOME = os.path.expanduser('~/voto-sort-runs')
 OLD_RUNS_HOME = os.path.expanduser('~/photo-sort-runs')   # runs made by photo-sort 1.x
 CACHE_HOME = os.path.expanduser('~/.voto-sort')
@@ -87,6 +91,8 @@ FAT_SAFE_SHARE = 0.80
 PLAN_FIELDS = ['id', 'src', 'dst', 'size', 'sha256', 'date', 'source', 'orig_mtime', 'orig_crtime']
 SCAN_FIELDS = ['name', 'size', 'sha256', 'date', 'source', 'kind', 'model', 'lat', 'lon',
                'orig_mtime', 'orig_crtime', 'error']
+# File names the system gives us may not be valid text (Linux: any bytes). Keep them exact in our files.
+FS_ERRORS = 'surrogatepass' if os.name == 'nt' else 'surrogateescape'
 
 
 class Problem(Exception):
@@ -107,8 +113,14 @@ T = _Term()
 
 
 def _windows_console():
-    """Let the Windows console show colours, and never crash on characters like ✔ or ━."""
+    """Let the Windows console show colours, and never crash on characters like ✔ or ━
+    (or, on Linux, on file names that are not valid UTF-8)."""
     if os.name != 'nt':
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(errors='replace')
+            except (AttributeError, ValueError):
+                pass
         return
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -479,7 +491,7 @@ def pick_many(question, options, hint='↑↓ move · space tick · enter done')
 
 
 class Bar:
-    """A gradient progress bar with speed and time left."""
+    """A progress bar with speed and time left."""
 
     def __init__(self, label, total, unit='files'):
         self.label, self.total, self.unit = label, max(total, 1), unit
@@ -609,7 +621,7 @@ class Spinner:
 # macOS, Linux and Windows each do these differently. Everything else is plain Python.
 
 MAC, LINUX, WINDOWS = sys.platform == 'darwin', sys.platform.startswith('linux'), os.name == 'nt'
-JUNK = {'.DS_Store', 'Thumbs.db', 'desktop.ini'}   # files systems leave in folders by themselves
+JUNK = {'.DS_Store', 'Thumbs.db', 'desktop.ini', '.directory'}  # files systems leave in folders by themselves
 
 
 def sync():
@@ -619,7 +631,28 @@ def sync():
 
 
 def only_junk(d):
-    return all(x.startswith('.') or x in JUNK for x in os.listdir(d))
+    """Does this folder hold nothing but files the system made by itself (.DS_Store, ._ companions)?
+    Hidden files and folders a person or an app put there do not count as junk."""
+    return all((x in JUNK or x.startswith('._')) and os.path.isfile(os.path.join(d, x))
+               for x in os.listdir(d))
+
+
+def load_json(path, default):
+    """Read one of our small JSON files; a missing or damaged one gives the default."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, obj):
+    """Write a JSON file so that a crash leaves either the old or the new one, never half."""
+    with open(path + '.tmp', 'w', encoding='utf-8') as f:
+        json.dump(obj, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + '.tmp', path)
 
 
 def open_in_file_manager(path):
@@ -665,11 +698,12 @@ def on_battery():
             ps = _Power()
             return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps))) and ps.ac == 0
         base = '/sys/class/power_supply'
-        mains = []
-        for n in os.listdir(base):
-            kind = open(os.path.join(base, n, 'type')).read().strip()
-            if kind == 'Mains' and os.path.exists(os.path.join(base, n, 'online')):
-                mains.append(open(os.path.join(base, n, 'online')).read().strip() == '1')
+
+        def read(*parts):
+            with open(os.path.join(base, *parts)) as f:
+                return f.read().strip()
+        mains = [read(n, 'online') == '1' for n in os.listdir(base)
+                 if read(n, 'type') == 'Mains' and os.path.exists(os.path.join(base, n, 'online'))]
         return bool(mains) and not any(mains)
     except Exception:
         return False
@@ -690,20 +724,63 @@ def volume_of(path):
         name = fs.value.lower() if ok_ else ''
         return mnt, drive, _FS.get(name, name)
     best = ('/', '', '')
-    if MAC:
-        out = subprocess.run(['mount'], capture_output=True, text=True).stdout
-        mounts = [m.groups() for m in (re.match(r'^(\S+) on (.+) \(([^,)]+)', l) for l in out.splitlines()) if m]
-    else:
-        mounts = []
-        for line in open('/proc/mounts'):
-            parts = line.split()
-            if len(parts) >= 3:
-                unesc = lambda s: re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
-                mounts.append((unesc(parts[0]), unesc(parts[1]), parts[2]))
-    for dev, mnt, fs in mounts:
+    for dev, mnt, fs in _mount_table():
         if (path == mnt or path.startswith(mnt.rstrip('/') + '/')) and len(mnt) >= len(best[0]):
             best = (mnt, dev, _FS.get(fs, fs))
     return best
+
+
+def _mount_table():
+    """[(device, mountpoint, fstype)] of everything mounted (macOS and Linux)."""
+    if MAC:
+        out = subprocess.run(['mount'], capture_output=True, text=True).stdout
+        return [m.groups() for m in (re.match(r'^(\S+) on (.+) \(([^,)]+)', l) for l in out.splitlines()) if m]
+    mounts = []
+    unesc = lambda s: re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
+    with open('/proc/mounts') as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 3:
+                mounts.append((unesc(parts[0]), unesc(parts[1]), parts[2]))
+    return mounts
+
+
+_NOT_DRIVES = {'nfs', 'nfs4', 'smbfs', 'cifs', 'afpfs', 'webdav', 'autofs', 'devfs', 'proc', 'sysfs',
+               'tmpfs', 'fuse.sshfs', 'cgroup', 'cgroup2', 'overlay', 'squashfs'}
+
+
+def mountpoints():
+    """Where local drives are mounted right now (network shares are left out: they can hang)."""
+    if WINDOWS:
+        k32 = ctypes.windll.kernel32
+        bits = k32.GetLogicalDrives()
+        roots = [f'{chr(65 + k)}:\\' for k in range(26) if bits >> k & 1]
+        return [r for r in roots if k32.GetDriveTypeW(r) in (2, 3)]  # removable, fixed
+    return [mnt for _, mnt, fs in _mount_table() if fs not in _NOT_DRIVES]
+
+
+def drive_id(mnt):
+    """The drive's own serial number / UUID, the same wherever and under whatever name it is mounted.
+    '' when the system does not tell."""
+    try:
+        if MAC:
+            import plistlib
+            out = subprocess.run(['diskutil', 'info', '-plist', mnt], capture_output=True, timeout=30).stdout
+            return str(plistlib.loads(out).get('VolumeUUID') or '')
+        if WINDOWS:
+            serial = ctypes.c_uint32()
+            if ctypes.windll.kernel32.GetVolumeInformationW(mnt, None, 0, ctypes.byref(serial), None, None, None, 0):
+                return f'{serial.value:08X}'
+            return ''
+        dev = next((d for d, m, _ in _mount_table() if m == mnt), '')
+        if dev.startswith('/dev/') and os.path.isdir('/dev/disk/by-uuid'):
+            real = os.path.realpath(dev)
+            for n in os.listdir('/dev/disk/by-uuid'):
+                if os.path.realpath(os.path.join('/dev/disk/by-uuid', n)) == real:
+                    return n
+    except Exception:
+        pass
+    return ''
 
 
 def volume_label(mnt):
@@ -883,11 +960,7 @@ def _check_key(mnt):
 
 
 def _check_times():
-    try:
-        with open(CHECK_TIMES, encoding='utf-8') as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return load_json(CHECK_TIMES, {})
 
 
 def _save_check_time(key, secs):
@@ -895,9 +968,7 @@ def _save_check_time(key, secs):
     times[key] = round(secs, 1)
     try:
         os.makedirs(CACHE_HOME, exist_ok=True)
-        with open(CHECK_TIMES + '.tmp', 'w', encoding='utf-8') as f:
-            json.dump(times, f, indent=1)
-        os.replace(CHECK_TIMES + '.tmp', CHECK_TIMES)
+        save_json(CHECK_TIMES, times)
     except OSError:
         pass
 
@@ -939,7 +1010,8 @@ def _check_cmd(mnt, dev, fs):
 # sector, 37 on FAT16, which then differs from its backup copy), and updates the free-space
 # count only when the drive is unmounted. Checking a mounted drive always reports these.
 # They are not damage, so they are left out. Anything else is reported.
-_FSCK_NOISE = re.compile(r'^\s*$|^fsck|^exfatprogs|^Checking|^Reading|^Starting|^/dev/|files?,|clusters|'
+_FSCK_NOISE = re.compile(r'^\s*$|^fsck|^exfatprogs|^Checking|^Reading|^Starting|^/dev/|'
+                         r'^\S+: \d+ files?, \d+/\d+ clusters$|'  # the closing summary line
                          r'^Leaving|dirty bit|not properly unmounted|data may be corrupt|^\s*\d+\) |'
                          r'free cluster summary|auto-correcting|^\s*\*\*\*', re.I)
 _BOOT_DIFF = re.compile(r'^\s*(\d+):([0-9a-f]{2})/([0-9a-f]{2})\s*$', re.I)
@@ -1014,6 +1086,11 @@ def _health_other(folder, mnt, dev, fs, repair, label):
     return Health('failed', text=text)
 
 
+def _inside(path, mnt):
+    path = os.path.realpath(path) if path else ''
+    return bool(path) and (path == mnt or path.startswith(mnt.rstrip('/') + '/'))
+
+
 def health_check(folder, repair=False, label=None):
     """Run the system's disk check (or repair, on macOS) with a progress bar."""
     mnt, dev, fs = volume_of(folder)
@@ -1021,6 +1098,10 @@ def health_check(folder, repair=False, label=None):
         return Health('internal')
     if not MAC:
         return _health_other(folder, mnt, dev, fs, repair, label)
+    if fs not in ('apfs', 'hfs') and _inside(START_CWD, mnt):  # FAT/exFAT/NTFS are unmounted to be
+        # checked, and this Terminal holds the drive (APFS and Mac OS Extended are checked while mounted)
+        return Health('busy', ['This Terminal window is inside the drive. Type  cd ~  then start voto-sort again.'],
+                      holder='terminal')
     cmd = ['diskutil', 'repairVolume' if repair else 'verifyVolume', mnt]
     drive_key, size = _check_key(mnt)
     spin = Spinner(label or ('Repairing the drive' if repair else 'Checking drive'))
@@ -1080,6 +1161,8 @@ def health_check(folder, repair=False, label=None):
 # ======================================================== reading what's in files
 
 QT_EPOCH = dt.datetime(1904, 1, 1)
+# Action cameras and drones put their own clock (local time) in the video header, not UTC.
+LOCAL_CLOCK_CAMERAS = re.compile(rb'GoPro|DJI|Insta360')
 EXIF_DATE = re.compile(r'(\d{4})[:\-](\d\d)[:\-](\d\d)[ T](\d\d):(\d\d):(\d\d)')
 
 
@@ -1225,7 +1308,9 @@ def builtin_photo_meta(p):
 
 
 def photo_meta(p):
-    """(date, source, model, gps, screenshot_hint)"""
+    """(date, source, model, gps, screenshot_hint). Pillow first if installed, then the built-in
+    reader, then (macOS) sips. Each date field is tried in turn until one makes sense."""
+    pil = None
     if Image is not None:
         try:
             with Image.open(p) as im:
@@ -1240,28 +1325,30 @@ def photo_meta(p):
                     xmp = xmp.decode('utf8', 'ignore')
                 shot = 'Screenshot' in comment or 'Screenshot' in xmp
                 d, src = None, 'none'
-                for tag, name in ((36867, 'exif:DateTimeOriginal'), (36868, 'exif:DateTimeDigitized')):
-                    if sub.get(tag):
-                        d, src = parse_local(str(sub[tag])), name
+                xmp_m = re.search(r'DateCreated[>="]+([0-9T:\-]+)', xmp) if xmp else None
+                for value, name in ((sub.get(36867), 'exif:DateTimeOriginal'),
+                                    (sub.get(36868), 'exif:DateTimeDigitized'),
+                                    (ex.get(306), 'exif:DateTime'),
+                                    (xmp_m and xmp_m.group(1), 'xmp:DateCreated')):
+                    if value and parse_local(str(value)):
+                        d, src = parse_local(str(value)), name
                         break
-                if d is None and ex.get(306):
-                    d, src = parse_local(str(ex[306])), 'exif:DateTime'
-                if d is None and xmp:
-                    m = re.search(r'DateCreated[>="]+([0-9T:\-]+)', xmp)
-                    if m:
-                        d, src = parse_local(m.group(1)), 'xmp:DateCreated'
-                return d, src, model, gps, shot
+                pil = (d, src, model, gps, shot)
         except Exception:
             pass  # e.g. HEIC without a plugin
+    if pil and pil[0]:
+        return pil
     found = builtin_photo_meta(p)
     if found and found[0]:
         return found
+    found = found or pil
     if MAC:  # last try: ask macOS
         try:
             out = subprocess.run(['sips', '-g', 'creation', p], capture_output=True, text=True, timeout=30).stdout
             m = re.search(r'creation:\s*(.+)', out)
-            if m and parse_local(m.group(1)):
-                return parse_local(m.group(1)), 'sips:creation', '', None, False
+            if m and parse_local(m.group(1)):  # keep what was already read: camera, place, screenshot
+                _, _, model, gps, shot = found or (None, '', '', None, False)
+                return parse_local(m.group(1)), 'sips:creation', model, gps, shot
         except Exception:
             pass
     return found or (None, 'none', '', None, False)
@@ -1310,8 +1397,11 @@ def video_meta(p):
                 ver = f.read(4)[0]
                 secs = struct.unpack('>Q' if ver == 1 else '>I', f.read(8 if ver == 1 else 4))[0]
                 if secs:
-                    utc = QT_EPOCH + dt.timedelta(seconds=secs)
-                    return dt.datetime.fromtimestamp(calendar.timegm(utc.timetuple())), 'qt:mvhd(utc->local)', '', gps
+                    t = QT_EPOCH + dt.timedelta(seconds=secs)
+                    if LOCAL_CLOCK_CAMERAS.search(data):  # these write the camera's own clock here
+                        return t, 'qt:mvhd(camera clock)', '', gps
+                    # phones write UTC here: shown in this computer's time zone
+                    return dt.datetime.fromtimestamp(calendar.timegm(t.timetuple())), 'qt:mvhd(utc->local)', '', gps
             return None, 'none', '', gps
     except Exception:
         return None, 'none', '', None
@@ -1338,16 +1428,12 @@ def run_paths(run):
 
 
 def load_meta(run):
-    return json.load(open(run_paths(run)['meta'], encoding='utf-8'))
+    with open(run_paths(run)['meta'], encoding='utf-8') as f:
+        return json.load(f)
 
 
 def save_meta(run, meta):
-    p = run_paths(run)['meta']
-    with open(p + '.tmp', 'w', encoding='utf-8') as fh:
-        json.dump(meta, fh, indent=1)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(p + '.tmp', p)
+    save_json(run_paths(run)['meta'], meta)
 
 
 def load_run(run):
@@ -1355,12 +1441,17 @@ def load_run(run):
     p = run_paths(run)
     if not os.path.exists(p['meta']):
         raise Problem(f'{run} is not a voto-sort run folder.')
-    plan = list(csv.DictReader(open(p['plan'], newline='', encoding='utf-8'))) if os.path.exists(p['plan']) else []
+    plan = read_csv(p['plan']) if os.path.exists(p['plan']) else []
     return run, p, load_meta(run), plan
 
 
+def read_csv(path):
+    with open(path, newline='', encoding='utf-8', errors=FS_ERRORS) as fh:
+        return list(csv.DictReader(fh))
+
+
 def write_csv(path, fields, rows):
-    with open(path + '.tmp', 'w', newline='', encoding='utf-8') as fh:
+    with open(path + '.tmp', 'w', newline='', encoding='utf-8', errors=FS_ERRORS) as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction='ignore')
         w.writeheader()
         w.writerows(rows)
@@ -1374,38 +1465,90 @@ def journal_state(path):
     state = {}
     if not os.path.exists(path):
         return state
-    for line in open(path, encoding='utf-8', errors='replace'):
-        parts = line.rstrip('\n').split(' ', 2)
-        if len(parts) < 2:
-            continue
-        ev, i = parts[0], parts[1]
-        state[i] = {'START': 'start', 'DONE': 'moved', 'UNDO-START': 'undo-start',
-                    'UNDO-DONE': 'home'}.get(ev, state.get(i, 'home'))
+    with open(path, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            parts = line.rstrip('\n').split(' ', 2)
+            if len(parts) < 2:
+                continue
+            ev, i = parts[0], parts[1]
+            state[i] = {'START': 'start', 'DONE': 'moved', 'UNDO-START': 'undo-start',
+                        'UNDO-DONE': 'home'}.get(ev, state.get(i, 'home'))
     return state
 
 
+def same_file(path, r):
+    """Is the planned file at path (right size)? Guards against a different file with the same name."""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) == int(r['size'])
+    except OSError:
+        return False
+
+
 def reconcile(folder, plan, jpath):
-    """After an interruption, look at the disk to settle any half-recorded move."""
+    """Look at the drive to settle what the log cannot know for sure:
+    - a move that was cut off halfway (START without DONE),
+    - a move logged as done whose rename never reached the drive (the drive is flushed every
+      BATCH files, so after an unplug or power cut the last few can be back at their old names)."""
     state = journal_state(jpath)
     byid = {r['id']: r for r in plan}
-    fixes = []
+    listing = {}
+
+    def there(rel):  # one folder listing instead of a lookup per file: fast on big FAT folders
+        d, n = os.path.split(rel)
+        if d not in listing:
+            try:
+                listing[d] = set(os.listdir(os.path.join(folder, d)))
+            except OSError:
+                listing[d] = set()
+        return n in listing[d] or os.path.lexists(os.path.join(folder, rel))
+
+    fixes, back_home, forward, lost, both = [], 0, 0, [], []
     for i, s in state.items():
-        if s not in ('start', 'undo-start'):
+        r = byid.get(i)
+        if r is None:
             continue
-        r = byid[i]
         src, dst = os.path.join(folder, r['src']), os.path.join(folder, r['dst'])
+        if s == 'moved':
+            if not there(r['dst']) and same_file(src, r):
+                fixes.append(f'UNDO-DONE {i} found at its original place')
+                back_home += 1
+            continue
+        if s == 'home':
+            if not there(r['src']) and same_file(dst, r):
+                fixes.append(f'DONE {i} found at its new place')
+                forward += 1
+            continue
         se, de = os.path.lexists(src), os.path.lexists(dst)
-        if de and not se:
+        if de and not se and same_file(dst, r):
             fixes.append(f'DONE {i} recovered')
-        elif se and not de:
+        elif se and not de and same_file(src, r):
             fixes.append(f'UNDO-DONE {i} recovered')
-        else:
-            raise Problem(f'cannot tell where file #{i} is (original there: {se}, new place there: {de}):\n'
-                          f'    {src}\n    {dst}\n  Nothing more was changed. Look at those two paths first.')
+        elif not se and not de:  # cut off mid-rename and the drive lost the entry: report, don't block
+            fixes.append(f'DONE {i} lost: under neither name')
+            lost.append(r['src'])
+        elif se and de:  # both names there: leave both, never overwrite
+            fixes.append(f'DONE {i} both names there')
+            both.append(r['src'])
+        else:  # a file of another size: not ours
+            raise Problem(f'cannot tell where file #{i} is: a different file has its name.\n'
+                          f'    {src}\n    {dst}\n  Nothing more was changed. Is this the right drive?')
     if fixes:
         with open_journal(jpath) as fh:
             for line in fixes:
                 fsync_append(fh, line)
+    if back_home or forward:
+        note(f'{plural(back_home + forward, "move")} had not reached the drive before it was unplugged '
+             f'(or the {COMPUTER} stopped). Those files are taken as they are on the drive now.')
+    if lost:
+        warn(f'{plural(len(lost), "file")} were being moved when the drive went away and are under '
+             'neither name now. A drive check can often find them again:')
+        for n in lost[:8]:
+            note('· ' + n)
+    if both:
+        warn(f'{plural(len(both), "file")} are on the drive under both the old and the new name. '
+             'Both are left as they are:')
+        for n in both[:8]:
+            note('· ' + n)
     return journal_state(jpath)
 
 
@@ -1426,12 +1569,44 @@ def refuse_libraries(folder):
                               f'Export the photos to a normal folder and sort that.')
 
 
-def check_folder_ready(folder, meta):
-    if not os.path.isdir(folder):
-        raise Problem(f'{folder} is not there. Is the drive plugged in?')
+def has_side_copy(folder, run):
+    """Does the folder hold this run's own copy (.voto-sort/RUN)? Only the drive it ran on has it."""
+    return any(os.path.isdir(os.path.join(folder, s, os.path.basename(run))) for s in (SIDE,) + OLD_SIDES)
+
+
+def find_folder(run, meta):
+    """The run's folder on its own drive, wherever that drive is mounted now ('' if not plugged in).
+    A drive can come back under another name (/Volumes/NO NAME 1) or another letter (F: instead of E:)."""
+    want = meta.get('drive_id', '')
+    rel = os.path.relpath(meta['folder'], meta['mountpoint'])
+    for mnt in [meta['mountpoint']] + [m for m in mountpoints() if m != meta['mountpoint']]:
+        cand = os.path.normpath(os.path.join(mnt, rel))
+        if not os.path.isdir(cand) or volume_of(cand)[0] != mnt:
+            continue
+        if want:
+            got = drive_id(mnt)
+            if got == want or (not got and has_side_copy(cand, run)):  # '' : the system did not say
+                return cand
+        elif mnt == meta['mountpoint'] or has_side_copy(cand, run):  # runs from before 2.1 kept no id
+            return cand
+    return ''
+
+
+def check_folder_ready(run, meta):
+    """The folder to work on. Follows the drive if it is mounted somewhere else now, and refuses
+    a different drive that happens to have the same name and folders (camera cards often do)."""
+    folder = find_folder(run, meta)
+    if not folder:
+        if os.path.isdir(meta['folder']) and volume_of(meta['folder'])[0] == meta['mountpoint']:
+            raise Problem(f'the drive at {meta["mountpoint"]} is not the one this run was made on, '
+                          f'even if it has the same name. Nothing was changed. Plug in the right drive.')
+        raise Problem(f'{meta["folder"]} is not there. Is the drive plugged in?')
     refuse_libraries(folder)
-    if volume_of(folder)[0] != meta['mountpoint']:
-        raise Problem('the folder is no longer on the same drive as when it was scanned.')
+    if folder != meta['folder']:
+        note(f'The drive is now at {volume_of(folder)[0]}: continuing there.')
+        meta.update(folder=folder, mountpoint=volume_of(folder)[0])
+        save_meta(run, meta)
+    return folder
 
 
 def all_runs():
@@ -1450,6 +1625,17 @@ def all_runs():
         except Exception:
             return 0
     return sorted(out, key=created)  # oldest first, newest last
+
+
+def readable_runs():
+    """[(run, meta, plan, moved)], oldest first. A damaged run folder is left out, not a crash."""
+    out = []
+    for r in all_runs():
+        try:
+            out.append((r,) + run_progress(r))
+        except Exception:
+            pass
+    return out
 
 
 def run_progress(run):
@@ -1474,6 +1660,17 @@ def list_media(folder):
     return media, other, subdirs
 
 
+def file_sizes(folder, names):
+    """{name: size} of the files that are still there."""
+    sizes = {}
+    for n in names:
+        try:
+            sizes[n] = os.path.getsize(os.path.join(folder, n))
+        except OSError:
+            pass
+    return sizes
+
+
 def scan(folder, health=None):
     """Read every photo/video once: fingerprint + date + kind + camera + location. Read-only."""
     folder = os.path.abspath(folder)
@@ -1482,7 +1679,8 @@ def scan(folder, health=None):
     media, other, subdirs = list_media(folder)
     if not media:
         raise Problem('there are no photos or videos directly in this folder.')
-    sizes = {n: os.path.getsize(os.path.join(folder, n)) for n in media}
+    sizes = file_sizes(folder, media)
+    media = [n for n in media if n in sizes]  # a file deleted meanwhile is simply not there
     total = sum(sizes.values())
     bar = Bar('Reading files', total, unit='bytes')
     rows, done = [], 0
@@ -1510,19 +1708,27 @@ def scan(folder, health=None):
 
     os.makedirs(RUNS_HOME, exist_ok=True)
     stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
-    run = os.path.join(RUNS_HOME, f'{re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.basename(folder))}-{stamp}')
-    os.makedirs(run)
+    base = os.path.join(RUNS_HOME, f'{re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.basename(folder))}-{stamp}')
+    run, k = base, 2
+    while True:  # two scans of same-named folders in the same second
+        try:
+            os.makedirs(run)
+            break
+        except FileExistsError:
+            run, k = f'{base}-{k}', k + 1
     p = run_paths(run)
     write_csv(p['scan'], SCAN_FIELDS, rows)
     meta = {'tool': f'voto-sort {VERSION}', 'folder': folder, 'mountpoint': mnt, 'fstype': fs,
-            'device': dev, 'created': time.time(), 'health': health or 'skipped',
+            'device': dev, 'drive_id': '' if is_internal(mnt) else drive_id(mnt),  # own disk: its id
+            # changes with every macOS update (it names the system snapshot), and it cannot be swapped anyway
+            'created': time.time(), 'health': health or 'skipped',
             'other_files': other, 'subfolders': subdirs}
     save_meta(run, meta)
     return run
 
 
 def load_scan(run):
-    rows = list(csv.DictReader(open(run_paths(run)['scan'], newline='', encoding='utf-8')))
+    rows = read_csv(run_paths(run)['scan'])
     for r in rows:
         r['dt'] = dt.datetime.fromisoformat(r['date']) if r.get('date') else None
         r['size'] = int(r['size'])
@@ -1601,7 +1807,7 @@ def lookup_places(queries):
     cells = list(queries)
     os.makedirs(CACHE_HOME, exist_ok=True)
     path = os.path.join(CACHE_HOME, 'places.json')
-    cache = json.load(open(path, encoding='utf-8')) if os.path.exists(path) else {}
+    cache = load_json(path, {})
     key = lambda c: '%.2f,%.2f' % queries[c]
     todo = [c for c in sorted(set(cells)) if key(c) not in cache]
     if todo:
@@ -1629,11 +1835,11 @@ def lookup_places(queries):
                     bar.finish('stopped: the lookup service is not answering')
                     break
             if i % 20 == 0:
-                json.dump(cache, open(path, 'w', encoding='utf-8'))
+                save_json(path, cache)
             bar.update(i, c)
         else:
             bar.finish(f'{plural(len(todo), "place")} looked up')
-        json.dump(cache, open(path, 'w', encoding='utf-8'))
+        save_json(path, cache)
     return {c: cache[key(c)] for c in cells if key(c) in cache}
 
 
@@ -1654,7 +1860,7 @@ def safe_name(s, limit=60):
 # ================================================================= the plan
 
 def fat_entries(name):
-    return math.ceil(len(name.encode('utf-16-le')) / 2 / 13) + 1
+    return math.ceil(len(name.encode('utf-16-le', 'surrogatepass')) / 2 / 13) + 1
 
 
 def new_name(r, names):
@@ -1699,7 +1905,7 @@ def build_plan(run, by='year', names='dated', screenshots=False, videos=False, d
     state = journal_state(p['journal'])
     if any(s != 'home' for s in state.values()):
         raise Problem('files from this run were already moved; the plan can no longer change.')
-    folder = meta['folder']
+    folder = check_folder_ready(run, meta)  # the plan looks at what is already on the drive
     rows = [r for r in load_scan(run) if not r['error']]
     places = places or {}
 
@@ -1783,11 +1989,15 @@ def build_plan(run, by='year', names='dated', screenshots=False, videos=False, d
     for r in plan:
         sub = os.path.dirname(r['dst'])
         per[sub] += fat_entries(os.path.basename(r['dst'])) + (fat_entries('._' + os.path.basename(r['dst'])) if MAC else 0)
-    if by == 'flat':  # files staying behind still count
+    if meta['fstype'] == 'msdos':  # what is already in those folders counts too
         moving = {r['src'] for r in plan}
-        for n in os.listdir(folder):
-            if n not in moving:
-                per[''] += fat_entries(n)
+        for sub in list(per):
+            try:
+                there = os.listdir(os.path.join(folder, sub))
+            except OSError:
+                continue  # a new folder
+            per[sub] += sum(fat_entries(n) for n in there
+                            if not (sub == '' and (n in moving or n[2:] in moving)))  # ._ goes along
     too_full = sorted(s or '(the folder itself)' for s, e in per.items()
                       if meta['fstype'] == 'msdos' and e > FAT_DIR_LIMIT * FAT_SAFE_SHARE)
 
@@ -1821,8 +2031,9 @@ def show_preview(plan, folder):
             say(f'    {branch}{st("…", DARK)}')
             continue
         sub = f'  in {plural(len(t[1]), "folder")}' if t[1] else ''
-        say(f'    {branch}{st(name + "/", MINT)}'
-            f'{" " * max(1, 18 - len(name))}{st(f"{t[0]:,}", WHITE)}{st(sub, GREY)}')
+        shown_name = name if name.startswith('(') else name + '/'
+        say(f'    {branch}{st(shown_name, MINT)}'
+            f'{" " * max(1, 19 - len(shown_name))}{st(f"{t[0]:,}", WHITE)}{st(sub, GREY)}')
     subs = sorted({'/'.join(r['dst'].split('/')[:2]) for r in plan if r['dst'].count('/') >= 2
                    and r['dst'].split('/')[0] not in (SHOTS, VIDS, DUPES)})
     if subs:
@@ -1847,11 +2058,17 @@ def _on_sigint(signum, frame):
     _Stop.requested = True
 
 
+def _stopped_because(folder, what, moved):
+    if not os.path.isdir(folder):
+        what = 'the drive is gone (unplugged?)'
+    return (f'{what}. Stopped.\n  {moved:,} files were moved before this, all logged. '
+            f'Run voto-sort again to continue, or undo.')
+
+
 def apply_moves(run, only=None, label='Sorting'):
     """Move files as planned. Journaled before+after every move, resumable, never overwrites."""
     run, p, meta, plan = load_run(run)
-    folder = meta['folder']
-    check_folder_ready(folder, meta)
+    folder = check_folder_ready(run, meta)
     if meta.get('refuse'):
         raise Problem(f'folders {", ".join(meta["refuse"])} would be too full for this drive. Plan again by month.')
     keep_awake()
@@ -1877,13 +2094,26 @@ def apply_moves(run, only=None, label='Sorting'):
             spin.tick(f'{k:,}/{len(todo):,}')
     spin.finish(None, '')  # all fine: nothing to say
 
+    # Note which folders this run makes, before making them: undo removes only those.
+    # (Runs from before 2.1 that already moved files did not note them; undo then falls back.)
+    subs = sorted({os.path.dirname(r['dst']) for r in todo if os.path.dirname(r['dst'])})
+    if 'made_dirs' in meta or all(s == 'home' for s in state.values()):
+        made = set(meta.get('made_dirs') or [])
+        for sub in subs:
+            d = sub
+            while d:
+                if not os.path.isdir(os.path.join(folder, d)):
+                    made.add(d)
+                d = os.path.dirname(d)
+        meta['made_dirs'] = sorted(made)
+        save_meta(run, meta)
     side = os.path.join(folder, SIDE, os.path.basename(run))
     os.makedirs(side, exist_ok=True)
     hide(os.path.join(folder, SIDE))
     for k in ('plan', 'meta', 'report'):
         if os.path.exists(p[k]):
             shutil.copy2(p[k], side)
-    for sub in sorted({os.path.dirname(r['dst']) for r in todo if os.path.dirname(r['dst'])}):
+    for sub in subs:
         os.makedirs(os.path.join(folder, sub), exist_ok=True)
     sync()
 
@@ -1903,11 +2133,11 @@ def apply_moves(run, only=None, label='Sorting'):
                 except Exception as e:
                     fsync_append(j, f'FAIL {r["id"]} {e!r}')
                     sync()
-                    raise Problem(f'moving {r["src"]} failed: {e}\n  {moved:,} files were moved before this, '
-                                  'all logged. Run voto-sort again to continue, or undo.')
-                if os.path.lexists(src) or not os.path.isfile(dst) or os.path.getsize(dst) != int(r['size']):
+                    raise Problem(_stopped_because(folder, f'moving {r["src"]} failed: {e}', moved))
+                if os.path.lexists(src) or not same_file(dst, r):
                     sync()
-                    raise Problem(f'after moving {r["src"]} the result does not look right. Stopped.')
+                    raise Problem(_stopped_because(folder, f'after moving {r["src"]} the result does not '
+                                                           'look right', moved))
                 fsync_append(j, f'DONE {r["id"]}')
                 moved += 1
                 if moved % BATCH == 0:
@@ -1916,9 +2146,12 @@ def apply_moves(run, only=None, label='Sorting'):
     finally:
         signal.signal(signal.SIGINT, old)
         sync()
-        if os.path.exists(p['journal']):
-            shutil.copy2(p['journal'], side)
-            sync()
+        try:
+            if os.path.exists(p['journal']):
+                shutil.copy2(p['journal'], side)
+                sync()
+        except OSError:
+            pass  # the drive is gone: the log on this computer is the one that counts
     if _Stop.requested:
         bar.finish(f'paused after {moved:,}')
         raise Problem(f'paused safely after {moved:,} moves. Run voto-sort again to continue.')
@@ -1929,20 +2162,31 @@ def apply_moves(run, only=None, label='Sorting'):
 
 def set_dates(run):
     run, p, meta, plan = load_run(run)
-    folder = meta['folder']
-    check_folder_ready(folder, meta)
+    folder = check_folder_ready(run, meta)
     keep_awake()
     state = reconcile(folder, plan, p['journal'])
     todo = [r for r in plan if r['date'] and state.get(r['id']) == 'moved']
     bar = Bar('Setting dates', len(todo))
+    missed = []
     for n, r in enumerate(todo, 1):
         ts = time.mktime(dt.datetime.fromisoformat(r['date']).timetuple())
-        set_times(os.path.join(folder, r['dst']), ts, ts)
+        path = os.path.join(folder, r['dst'])
+        try:
+            set_times(path, ts, ts)
+        except OSError as e:
+            if not os.path.isdir(folder):
+                raise Problem('the drive is gone (unplugged?). Plug it back in and run voto-sort again.')
+            why = 'not where the sort put it' if not os.path.lexists(path) else e.strerror or str(e)
+            missed.append(f'{r["dst"]}  ({why})')
         if n % BATCH == 0:
             sync()
         bar.update(n, r['dst'])
     sync()
-    bar.finish(f'{len(todo):,} files dated')
+    bar.finish(f'{len(todo) - len(missed):,} files dated')
+    if missed:
+        warn(f'{plural(len(missed), "file")} could not be dated:')
+        for m in missed[:8]:
+            note('· ' + m)
     meta['dates_done'] = time.time()
     save_meta(run, meta)
     return len(todo)
@@ -1950,8 +2194,7 @@ def set_dates(run):
 
 def verify(run, health=True):
     run, p, meta, plan = load_run(run)
-    folder = meta['folder']
-    check_folder_ready(folder, meta)
+    folder = check_folder_ready(run, meta)
     keep_awake()
     state = reconcile(folder, plan, p['journal'])
     total = sum(int(r['size']) for r in plan)
@@ -1975,11 +2218,15 @@ def verify(run, health=True):
         if h.hexdigest() != r['sha256']:
             bad_files.append(f'changed  {path}')
     bar.finish(f'{len(plan) - len(bad_files):,}/{len(plan):,} identical')
+    waiting = sum(1 for r in plan if state.get(r['id']) != 'moved')
+    if waiting and waiting < len(plan):
+        note(f'{plural(waiting, "file")} not sorted yet (still at the old name). '
+             f'To finish: voto-sort apply "{run}"')
     h = health_check(folder) if health else Health('skipped')
-    good = not bad_files and h.status in ('ok', 'internal', 'skipped', 'unavailable')
-    if good:
+    meta['health_after'] = h.status
+    if not bad_files:  # every file is identical; the drive check result is kept on its own
         meta['verified'] = time.time()
-        save_meta(run, meta)
+    save_meta(run, meta)
     return bad_files, h
 
 
@@ -1997,58 +2244,94 @@ def remove_tree(path):
 
 
 def undo(run):
+    """Put every moved file back. A file that is no longer where the sort put it is skipped and
+    reported; it never stops the others. Returns the files that could not be put back."""
     run, p, meta, plan = load_run(run)
-    folder = meta['folder']
-    check_folder_ready(folder, meta)
+    folder = check_folder_ready(run, meta)
     keep_awake()
     state = reconcile(folder, plan, p['journal'])
     back = [r for r in plan if state.get(r['id']) == 'moved'][::-1]
     bar = Bar('Putting back', len(back))
-    n = 0
+    n, left, undated = 0, [], 0
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # finish undo once started
     try:
         with open_journal(p['journal']) as j:
-            for r in back:
+            for k, r in enumerate(back, 1):
                 src, dst = os.path.join(folder, r['src']), os.path.join(folder, r['dst'])
+                bar.update(k, r['src'])
+                if not os.path.lexists(dst):
+                    if not os.path.isdir(folder):
+                        raise Problem(f'the drive is gone (unplugged?) after putting back {n:,} files, '
+                                      'all logged. Plug it back in and run undo again to continue.')
+                    if same_file(src, r):  # already back at its old name
+                        fsync_append(j, f'UNDO-DONE {r["id"]} found at its original place')
+                        n += 1
+                    else:
+                        left.append(f'{r["dst"]}  (not there any more)')
+                    continue
+                if os.path.lexists(src):  # never overwrite
+                    left.append(f'{r["dst"]}  (another file is now called {r["src"]})')
+                    continue
                 fsync_append(j, f'UNDO-START {r["id"]}')
                 try:
                     move_no_overwrite(dst, src)
-                    set_times(src, float(r['orig_mtime']), r['orig_crtime'])
                 except Exception as e:
                     fsync_append(j, f'FAIL {r["id"]} undo {e!r}')
                     sync()
-                    raise Problem(f'putting back {r["dst"]} failed: {e}. Run undo again to continue.')
+                    if not os.path.isdir(folder):
+                        raise Problem(f'the drive is gone (unplugged?) after putting back {n:,} files, '
+                                      'all logged. Plug it back in and run undo again to continue.')
+                    left.append(f'{r["dst"]}  ({e})')
+                    continue
                 fsync_append(j, f'UNDO-DONE {r["id"]}')
                 n += 1
+                try:
+                    set_times(src, float(r['orig_mtime']), r['orig_crtime'])
+                except (OSError, ValueError):
+                    undated += 1
                 if n % BATCH == 0:
                     sync()
-                bar.update(n, r['src'])
     finally:
         signal.signal(signal.SIGINT, old)
         sync()
     bar.finish(f'{n:,} back where they were')
-    dirs = set()
-    for r in plan:
-        d = os.path.dirname(r['dst'])
-        while d:
-            dirs.add(d)
-            d = os.path.dirname(d)
-    for sub in sorted(dirs, key=lambda d: d.count('/'), reverse=True):
+    if undated:
+        warn(f'{plural(undated, "file")} are back, but their old dates could not be set.')
+    if left:
+        warn(f'{plural(len(left), "file")} could not be put back, so they stay as they are:')
+        for line in left[:10]:
+            note('· ' + line)
+        if len(left) > 10:
+            note(f'· … and {len(left) - 10} more')
+
+    # remove the folders this run made, if nothing else is in them now
+    made = meta.get('made_dirs')
+    if made is None:  # runs from before 2.1: every folder the plan names
+        made = set()
+        for r in plan:
+            d = os.path.dirname(r['dst'])
+            while d:
+                made.add(d)
+                d = os.path.dirname(d)
+    for sub in sorted(made, key=lambda d: d.count('/'), reverse=True):
         d = os.path.join(folder, sub)
         if os.path.isdir(d) and only_junk(d):
             remove_tree(d)
-    for side in (SIDE,) + OLD_SIDES:  # the run's copy inside the folder is no longer needed
-        top = os.path.join(folder, side)
-        copy = os.path.join(top, os.path.basename(run))
-        if os.path.isdir(copy):
-            remove_tree(copy)
-        if os.path.isdir(top) and only_junk(top):
-            remove_tree(top)
+    if not left:  # the run's copy inside the folder is no longer needed
+        for side in (SIDE,) + OLD_SIDES:
+            top = os.path.join(folder, side)
+            copy = os.path.join(top, os.path.basename(run))
+            if os.path.isdir(copy):
+                remove_tree(copy)
+            if os.path.isdir(top) and only_junk(top):
+                remove_tree(top)
+        if 'made_dirs' in meta:
+            meta['made_dirs'] = []
     sync()
     meta.pop('dates_done', None)
     meta.pop('verified', None)
     save_meta(run, meta)
-    return n
+    return left
 
 
 # ====================================================================== wizard
@@ -2076,6 +2359,12 @@ def wizard_health(folder):
         if h.status == 'ok':
             return 'ok'
         if h.status == 'unavailable':
+            return 'skipped'
+        if h.status == 'busy' and h.holder == 'terminal':  # trying again cannot help
+            warn('This Terminal window is inside the drive, so macOS cannot check it.')
+            note('Next time type  cd ~  first, then start voto-sort.')
+            if choose('What now?', [{'label': 'Skip the health check'}, {'label': 'Stop'}]) == 1:
+                raise Quit
             return 'skipped'
         if h.status == 'busy':
             spot = 'mds' in h.holder or not h.holder
@@ -2150,7 +2439,7 @@ def wizard_plan(run, summary):
         if by in ('event', 'location') and summary['gps']:
             queries = place_queries(rows)
             cache_path = os.path.join(CACHE_HOME, 'places.json')
-            cached = json.load(open(cache_path, encoding='utf-8')) if os.path.exists(cache_path) else {}
+            cached = load_json(cache_path, {})
             new = [c for c, q in queries.items() if '%.2f,%.2f' % q not in cached]
             if not new:  # all known from earlier runs: nothing is sent
                 places = lookup_places(queries)
@@ -2193,24 +2482,26 @@ def wizard_plan(run, summary):
             continue
         show_preview(plan, meta['folder'])
         say()
-        c = choose('Ready?', [
-            {'label': 'Start with a small test batch', 'desc': 'recommended'},
+        tf = test_batch_folder(plan)  # None: no folder small enough to try first (e.g. Just rename)
+        opts = ([{'label': 'Start with a small test batch', 'desc': 'recommended'}] if tf else []) + [
             {'label': 'Sort everything now'},
             {'label': 'Change the options'},
-            {'label': 'Save the plan and stop', 'desc': 'nothing is moved'}])
-        if c == 2:
+            {'label': 'Save the plan and stop', 'desc': 'nothing is moved'}]
+        pick = opts[choose('Ready?', opts)]['label']
+        if pick == 'Change the options':
             continue
-        if c == 3:
+        if pick == 'Save the plan and stop':
             say()
             ok('Plan saved. Nothing was moved.')
             note(f'Later: voto-sort apply "{run}"')
             raise Quit
-        return plan, c == 0
+        return plan, tf if pick.startswith('Start') else None
 
 
 def test_batch_folder(plan):
+    """A small top folder to sort first and look at. None if there is none smaller than everything."""
     counts = collections.Counter(r['dst'].split('/')[0] for r in plan if '/' in r['dst'])
-    small = [(c, f) for f, c in counts.items() if f not in (UNKNOWN, DUPES)]
+    small = [(c, f) for f, c in counts.items() if f not in (UNKNOWN, DUPES) and c < len(plan)]
     if not small:
         return None
     small.sort()
@@ -2223,6 +2514,7 @@ def test_batch_folder(plan):
 def finish_run(run, t0):
     """Dates, verify, and the closing summary."""
     section('Finishing')
+    apply_moves(run)  # moves an unplug undid are done again here (nothing to do otherwise)
     set_dates(run)
     bad_files = []
     if confirm('Check every file against its fingerprint?', default=True, extra='recommended'):
@@ -2236,7 +2528,13 @@ def finish_run(run, t0):
             for i in h.issues[:8]:
                 note('· ' + i)
         elif h.status == 'busy':
-            warn('The final drive check could not run (the drive was busy). Files were all checked.')
+            warn('The final drive check could not run (the drive was busy).')
+            for i in h.issues:
+                note(i)
+        elif h.status == 'failed':
+            warn('The final drive check did not work:')
+            for line in h.text.strip().splitlines()[-4:]:
+                note(line)
     meta, plan, moved = run_progress(run)
     folders = {os.path.dirname(r['dst']) for r in plan if os.path.dirname(r['dst'])}
     say()
@@ -2250,6 +2548,24 @@ def finish_run(run, t0):
     say(f'     {st("Changed your mind?", GREY)} {st(undo_cmd, CYAN)}')
     say('  ' + st('━' * w, MINT))
     say()
+
+
+def same_place(meta, folder, mnt, here_id):
+    """Was this run made on this folder, on this very drive? Also when the drive is now mounted
+    under another name. Another card with the same name and folders is not a match."""
+    if not meta.get('drive_id') or not meta.get('mountpoint'):  # own disk, or runs from before 2.1
+        return meta.get('folder') == folder
+    if os.path.relpath(meta['folder'], meta['mountpoint']) != os.path.relpath(folder, mnt):
+        return False
+    if not here_id:
+        here_id.append(drive_id(mnt))
+    return here_id[0] in (meta['drive_id'], '')  # '': the system did not say; check_folder_ready decides
+
+
+def unfinished(meta, plan, moved):
+    """Moving stopped partway, or everything moved but the dates were never set.
+    (Skipping the final check does not count: the sort itself is complete.)"""
+    return 0 < moved < len(plan) or (moved == len(plan) and not meta.get('dates_done'))
 
 
 def wizard(folder=None):
@@ -2273,14 +2589,15 @@ def wizard(folder=None):
         f'{st("·", DARK)} {st(human(du.free) + " free", GREY)}')
 
     # an earlier run on this folder that did not finish?
+    here_id = []  # asked only when needed: it takes a moment on macOS
     for run in reversed(all_runs()):
         try:
             meta, plan, moved = run_progress(run)
         except Exception:
             continue
-        if meta.get('folder') != folder or not plan:
+        if not plan or not same_place(meta, folder, mnt, here_id):
             continue
-        if 0 < moved < len(plan) or (moved == len(plan) and not meta.get('verified')):
+        if unfinished(meta, plan, moved):
             section('Unfinished sorting found')
             say(f'    {st(f"{moved:,} of {len(plan):,}", WHITE, bold=True)} '
                 f'{st("files were moved in an earlier run on", GREY)} {st(time.strftime("%d %b %H:%M", time.localtime(meta["created"])), WHITE)}')
@@ -2291,8 +2608,8 @@ def wizard(folder=None):
             if c == 2:
                 raise Quit
             if c == 1:
-                undo(run)
-                ok('Everything from that run is back where it was.')
+                if not undo(run):
+                    ok('Everything from that run is back where it was.')
                 return
             if moved < len(plan):
                 apply_moves(run)
@@ -2307,7 +2624,7 @@ def wizard(folder=None):
         if subdirs:
             note('Subfolders: ' + ', '.join(subdirs[:12]) + (' …' if len(subdirs) > 12 else ''))
         return
-    total = sum(os.path.getsize(os.path.join(folder, n)) for n in media)
+    total = sum(file_sizes(folder, media).values())
     say(f'    {st("Found ", GREY)}  {st(plural(len(media), "photo or video", "photos and videos"), WHITE, bold=True)} '
         f'{st("·", DARK)} {st(human(total), GREY)}'
         + (f' {st("·", DARK)} {st(plural(len(subdirs), "subfolder") + " left alone", GREY)}' if subdirs else ''))
@@ -2327,7 +2644,7 @@ def wizard(folder=None):
     summary = summarize(rows)
     show_summary(summary)
 
-    plan, test_first = wizard_plan(run, summary)
+    plan, tf = wizard_plan(run, summary)
 
     while on_battery():
         warn(f'The {COMPUTER} is running on battery.')
@@ -2339,22 +2656,20 @@ def wizard(folder=None):
             raise Quit
 
     section('Sorting')
-    if test_first:
-        tf = test_batch_folder(plan)
-        if tf:
-            moved, left = apply_moves(run, only=tf, label=f'Test: {tf}')
-            shown = open_in_file_manager(os.path.join(folder, tf))
-            ok(f'{plural(moved, "file")} moved into {tf}/' + (f' · opened in {FILE_MANAGER}' if shown else ''))
-            c = choose('How does it look?', [
-                {'label': 'Looks good, sort the rest'},
-                {'label': 'Undo the test batch'},
-                {'label': 'Stop here', 'desc': 'continue later'}])
-            if c == 1:
-                undo(run)
+    if tf:
+        moved, left = apply_moves(run, only=tf, label=f'Test: {tf}')
+        shown = open_in_file_manager(os.path.join(folder, tf))
+        ok(f'{plural(moved, "file")} moved into {tf}/' + (f' · opened in {FILE_MANAGER}' if shown else ''))
+        c = choose('How does it look?', [
+            {'label': 'Looks good, sort the rest'},
+            {'label': 'Undo the test batch'},
+            {'label': 'Stop here', 'desc': 'continue later'}])
+        if c == 1:
+            if not undo(run):
                 ok('Test batch is back where it was.')
-                return
-            if c == 2:
-                raise Quit
+            return
+        if c == 2:
+            raise Quit
     apply_moves(run)
     finish_run(run, t0)
 
@@ -2429,22 +2744,23 @@ def cmd_verify(a):
 def cmd_undo(a):
     run = a.run
     if not run:
-        runs = [r for r in all_runs() if run_progress(r)[2] > 0]
+        runs = [(r, meta, moved) for r, meta, plan, moved in readable_runs() if moved > 0]
         if not runs:
             raise Problem('no run with moved files was found.')
-        opts = []
-        for r in runs:
-            meta, plan, moved = run_progress(r)
-            opts.append({'label': os.path.basename(r), 'desc': f'{moved:,} moved · {meta["folder"]}'})
-        run = runs[choose('Undo which run?', opts, default=len(runs) - 1)]
+        opts = [{'label': os.path.basename(r), 'desc': f'{moved:,} moved · {meta["folder"]}'}
+                for r, meta, moved in runs]
+        run = runs[choose('Undo which run?', opts, default=len(runs) - 1)][0]
     meta, plan, moved = run_progress(run)
     if not moved:
         ok('Nothing to undo in that run.')
         return
-    say(f'    {st(meta["folder"], WHITE, bold=True)}  {st(os.path.basename(run), GREY)}')
+    where = find_folder(run, meta) or meta['folder']  # the drive may be mounted elsewhere now
+    say(f'    {st(where, WHITE, bold=True)}  {st(os.path.basename(run), GREY)}')
     if T.interactive and not confirm(f'Put {plural(moved, "file")} in this folder back as they were?', default=False):
         raise Quit
-    undo(run)
+    left = undo(run)
+    if left:
+        raise Problem(f'{plural(len(left), "file")} could not be put back (see above). Everything else is back.')
     ok('Everything is back where it was.')
 
 
@@ -2469,12 +2785,11 @@ def cmd_status(a):
 
 
 def cmd_runs(a):
-    runs = all_runs()
+    runs = readable_runs()
     if not runs:
         ok('No runs yet.')
         return
-    for r in runs:
-        meta, plan, moved = run_progress(r)
+    for r, meta, plan, moved in runs:
         state = 'verified' if meta.get('verified') else ('moved' if plan and moved == len(plan) else
                                                          f'{moved:,}/{len(plan):,} moved' if plan else 'scanned')
         say(f'  {st(os.path.basename(r), WHITE, bold=True)}  {st(state, CYAN)}  {st(meta["folder"], GREY)}')
