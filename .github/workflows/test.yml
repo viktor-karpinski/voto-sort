@@ -1,0 +1,61 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.9', '3.13']
+        exclude:
+          - os: macos-latest   # no Python 3.9 for Apple Silicon runners; macOS's own is 3.9
+            python: '3.9'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Starts
+        run: |
+          python voto_sort.py --version
+          python voto_sort.py runs
+      - name: Sort and undo (computer's own disk)
+        run: python -m unittest discover -s tests -v
+
+  fat32:
+    name: ubuntu · on a FAT32 drive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Make and mount a FAT32 drive image
+        run: |
+          sudo apt-get install -y dosfstools
+          dd if=/dev/zero of="$RUNNER_TEMP/fat.img" bs=1M count=64
+          mkfs.vfat -F 32 -n VOTOTEST "$RUNNER_TEMP/fat.img"
+          sudo mkdir -p /mnt/vototest
+          sudo mount -o loop,uid=$(id -u),gid=$(id -g) "$RUNNER_TEMP/fat.img" /mnt/vototest
+      - name: Sort and undo on FAT32
+        env:
+          VOTO_TEST_DIR: /mnt/vototest
+          VOTO_EXPECT_FS: msdos
+        run: python -m unittest discover -s tests -v
+      - name: Drive check without admin rights says how to run it
+        run: |
+          mkdir -p "/mnt/vototest/Phone"
+          cp tests/test_voto_sort.py "/mnt/vototest/Phone/x.jpg"
+          python voto_sort.py scan /mnt/vototest/Phone | tee out.txt
+          grep -Eq "Skipping the drive check|Drive is healthy" out.txt
+      - name: Drive check with admin rights
+        run: |
+          sudo "$(which python)" voto_sort.py scan /mnt/vototest/Phone | tee out.txt
+          grep -q "Drive is healthy" out.txt

@@ -49,12 +49,16 @@ import urllib.request
 try:
     import termios
     import tty
-except ImportError:  # not macOS/Linux
+except ImportError:  # Windows
     termios = tty = None
+try:
+    import msvcrt
+except ImportError:  # macOS/Linux
+    msvcrt = None
 
 try:
     from PIL import Image
-except ImportError:  # falls back to macOS's sips for dates
+except ImportError:  # optional: the built-in reader below handles JPEG, HEIC, PNG, TIFF
     Image = None
 
 VERSION = '2.0'
@@ -102,13 +106,38 @@ class _Term:
 T = _Term()
 
 
+def _windows_console():
+    """Let the Windows console show colours, and never crash on characters like ✔ or ━."""
+    if os.name != 'nt':
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
+            pass
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetStdHandle.restype = ctypes.c_void_p
+        k32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        h = k32.GetStdHandle(-11)  # stdout
+        mode = ctypes.c_uint32()
+        if k32.GetConsoleMode(h, ctypes.byref(mode)):
+            k32.SetConsoleMode(h, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        k32.SetConsoleOutputCP(65001)
+    except Exception:
+        pass
+
+
 def _term_setup():
+    _windows_console()
     T.tty_out = sys.stdout.isatty()
-    T.interactive = T.tty_out and sys.stdin.isatty() and termios is not None
+    T.interactive = T.tty_out and sys.stdin.isatty() and (termios is not None or msvcrt is not None)
     T.color = (T.tty_out or os.environ.get('FORCE_COLOR')) and 'NO_COLOR' not in os.environ \
         and os.environ.get('TERM', '') != 'dumb'
     T.true = os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit') or \
-        os.environ.get('TERM_PROGRAM', '') in ('iTerm.app', 'WezTerm', 'vscode', 'ghostty', 'WarpTerminal')
+        os.environ.get('TERM_PROGRAM', '') in ('iTerm.app', 'WezTerm', 'vscode', 'ghostty', 'WarpTerminal') or \
+        'WT_SESSION' in os.environ  # Windows Terminal
 
 
 _term_setup()
@@ -298,7 +327,17 @@ KEYS = {b'\x1b[A': 'up', b'\x1bOA': 'up', b'\x1b[B': 'down', b'\x1bOB': 'down',
         b'\r': 'enter', b'\n': 'enter', b' ': 'space', b'\t': 'down', b'\x1b': 'esc'}
 
 
+WIN_KEYS = {'H': 'up', 'P': 'down', 'M': 'right', 'K': 'left'}
+
+
 def read_key():
+    if termios is None:  # Windows
+        ch = msvcrt.getwch()
+        if ch in ('\x00', '\xe0'):  # arrows come as two characters
+            return WIN_KEYS.get(msvcrt.getwch(), '')
+        if ch in ('\x03', '\x04', '\x1a'):
+            raise KeyboardInterrupt
+        return {'\r': 'enter', '\n': 'enter', ' ': 'space', '\t': 'down', '\x1b': 'esc'}.get(ch, ch.lower())
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
@@ -567,59 +606,159 @@ class Spinner:
 
 
 # ============================================================== system helpers
+# macOS, Linux and Windows each do these differently. Everything else is plain Python.
+
+MAC, LINUX, WINDOWS = sys.platform == 'darwin', sys.platform.startswith('linux'), os.name == 'nt'
+JUNK = {'.DS_Store', 'Thumbs.db', 'desktop.ini'}   # files systems leave in folders by themselves
+
+
+def sync():
+    """Flush everything to the drive. (Windows has no global flush; the log is flushed per line.)"""
+    if hasattr(os, 'sync'):
+        os.sync()
+
+
+def only_junk(d):
+    return all(x.startswith('.') or x in JUNK for x in os.listdir(d))
+
+
+def open_in_file_manager(path):
+    try:
+        if WINDOWS:
+            os.startfile(path)
+        else:
+            subprocess.run(['open' if MAC else 'xdg-open', path],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+FILE_MANAGER = 'Finder' if MAC else 'Explorer' if WINDOWS else 'the file manager'
+
 
 def keep_awake():
+    """Stop the computer from sleeping while files move."""
     try:
-        subprocess.Popen(['caffeinate', '-ims', '-w', str(os.getpid())],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except FileNotFoundError:
+        if MAC:
+            subprocess.Popen(['caffeinate', '-ims', '-w', str(os.getpid())],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif WINDOWS:
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # CONTINUOUS | SYSTEM_REQUIRED
+        elif shutil.which('systemd-inhibit'):
+            subprocess.Popen(['systemd-inhibit', '--what=sleep:idle', '--who=voto-sort', '--why=Sorting photos',
+                              'tail', f'--pid={os.getpid()}', '-f', '/dev/null'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
         pass
 
 
 def on_battery():
     try:
-        out = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True).stdout
-        return "'Battery Power'" in out
-    except FileNotFoundError:
+        if MAC:
+            out = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True).stdout
+            return "'Battery Power'" in out
+        if WINDOWS:
+            class _Power(ctypes.Structure):
+                _fields_ = [('ac', ctypes.c_ubyte), ('flag', ctypes.c_ubyte), ('pct', ctypes.c_ubyte),
+                            ('saver', ctypes.c_ubyte), ('life', ctypes.c_ulong), ('full', ctypes.c_ulong)]
+            ps = _Power()
+            return bool(ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(ps))) and ps.ac == 0
+        base = '/sys/class/power_supply'
+        mains = []
+        for n in os.listdir(base):
+            kind = open(os.path.join(base, n, 'type')).read().strip()
+            if kind == 'Mains' and os.path.exists(os.path.join(base, n, 'online')):
+                mains.append(open(os.path.join(base, n, 'online')).read().strip() == '1')
+        return bool(mains) and not any(mains)
+    except Exception:
         return False
 
 
+_FS = {'msdos': 'msdos', 'vfat': 'msdos', 'fat': 'msdos', 'fat32': 'msdos', 'fat16': 'msdos',
+       'exfat': 'exfat', 'ntfs': 'ntfs', 'ntfs3': 'ntfs', 'fuseblk': 'ntfs'}
+
+
 def volume_of(path):
-    """(mountpoint, device, fstype) of the volume holding path."""
+    """(mountpoint, device, fstype) of the volume holding path. FAT is always called 'msdos'."""
     path = os.path.realpath(path)
+    if WINDOWS:
+        drive = os.path.splitdrive(path)[0]
+        mnt = drive + '\\'
+        fs = ctypes.create_unicode_buffer(64)
+        ok_ = ctypes.windll.kernel32.GetVolumeInformationW(mnt, None, 0, None, None, None, fs, 64)
+        name = fs.value.lower() if ok_ else ''
+        return mnt, drive, _FS.get(name, name)
     best = ('/', '', '')
-    out = subprocess.run(['mount'], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        m = re.match(r'^(\S+) on (.+) \(([^,)]+)', line)
-        if not m:
-            continue
-        dev, mnt, fs = m.groups()
+    if MAC:
+        out = subprocess.run(['mount'], capture_output=True, text=True).stdout
+        mounts = [m.groups() for m in (re.match(r'^(\S+) on (.+) \(([^,)]+)', l) for l in out.splitlines()) if m]
+    else:
+        mounts = []
+        for line in open('/proc/mounts'):
+            parts = line.split()
+            if len(parts) >= 3:
+                unesc = lambda s: re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
+                mounts.append((unesc(parts[0]), unesc(parts[1]), parts[2]))
+    for dev, mnt, fs in mounts:
         if (path == mnt or path.startswith(mnt.rstrip('/') + '/')) and len(mnt) >= len(best[0]):
-            best = (mnt, dev, fs)
+            best = (mnt, dev, _FS.get(fs, fs))
     return best
+
+
+def volume_label(mnt):
+    if WINDOWS:
+        buf = ctypes.create_unicode_buffer(261)
+        if ctypes.windll.kernel32.GetVolumeInformationW(mnt, buf, 261, None, None, None, None, 0) and buf.value:
+            return f'{buf.value} ({mnt.rstrip(chr(92))})'
+        return mnt.rstrip('\\')
+    return os.path.basename(mnt.rstrip('/')) or mnt
 
 
 def fs_name(fs):
     return {'msdos': 'FAT32', 'exfat': 'exFAT', 'apfs': 'APFS', 'hfs': 'Mac OS Extended',
-            'ntfs': 'NTFS'}.get(fs, fs or 'unknown')
+            'ntfs': 'NTFS', 'ext4': 'ext4', 'btrfs': 'Btrfs'}.get(fs, fs or 'unknown')
 
 
 def is_internal(mnt):
-    return mnt == '/' or mnt.startswith('/System/')
+    """Is this the computer's own disk (no drive check needed or possible)?"""
+    if MAC:
+        return mnt == '/' or mnt.startswith('/System/')
+    if WINDOWS:
+        return mnt.rstrip('\\').upper() == os.environ.get('SystemDrive', 'C:').upper()
+    return not mnt.startswith(('/media/', '/mnt/', '/run/media/'))
 
 
-_libc = ctypes.CDLL('libc.dylib', use_errno=True) if sys.platform == 'darwin' else None
-RENAME_EXCL = 0x00000004
+OWN_DISK = "the Mac's own disk" if MAC else "this computer's own disk"
+COMPUTER = 'Mac' if MAC else 'computer'
+
+_libc = None
+if MAC:
+    _libc = ctypes.CDLL('libc.dylib', use_errno=True)
+elif LINUX:
+    try:
+        _libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        pass
 
 
 def move_no_overwrite(src, dst):
     """Rename src -> dst; never overwrite. Same volume only, so no data is copied."""
-    if _libc is not None:
-        if _libc.renamex_np(os.fsencode(src), os.fsencode(dst), RENAME_EXCL) == 0:
+    if MAC:
+        if _libc.renamex_np(os.fsencode(src), os.fsencode(dst), 0x4) == 0:  # RENAME_EXCL
             return
         err = ctypes.get_errno()
         if err not in (45, 78):  # anything but "not supported here"
             raise OSError(err, os.strerror(err), src)
+    elif LINUX and _libc is not None and hasattr(_libc, 'renameat2'):
+        if _libc.renameat2(-100, os.fsencode(src), -100, os.fsencode(dst), 1) == 0:  # RENAME_NOREPLACE
+            return
+        err = ctypes.get_errno()
+        if err not in (22, 38, 95):  # anything but "not supported here"
+            raise OSError(err, os.strerror(err), src)
+    elif WINDOWS:
+        os.rename(src, dst)  # Windows itself refuses to replace an existing file here
+        return
     if os.path.lexists(dst):
         raise FileExistsError(f'target already exists: {dst}')
     os.rename(src, dst)
@@ -637,14 +776,39 @@ class _Timespec(ctypes.Structure):
 
 
 def set_created(path, ts):
-    """Set Finder's 'Date Created'."""
-    if _libc is None:
-        return
-    al = _AttrList(5, 0, 0x00000200, 0, 0, 0, 0)  # ATTR_CMN_CRTIME
-    t = _Timespec(int(ts), 0)
-    if _libc.setattrlist(os.fsencode(path), ctypes.byref(al), ctypes.byref(t), ctypes.sizeof(t), 0) != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), path)
+    """Set the file's 'Date Created' (macOS and Windows; Linux has no way to set it)."""
+    if MAC:
+        al = _AttrList(5, 0, 0x00000200, 0, 0, 0, 0)  # ATTR_CMN_CRTIME
+        t = _Timespec(int(ts), 0)
+        if _libc.setattrlist(os.fsencode(path), ctypes.byref(al), ctypes.byref(t), ctypes.sizeof(t), 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
+    elif WINDOWS:
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        ft_p = ctypes.POINTER(wintypes.FILETIME)
+        k32.SetFileTime.argtypes = [wintypes.HANDLE, ft_p, ft_p, ft_p]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.CreateFileW(path, 0x100, 0x7, None, 3, 0x02000000, None)  # WRITE_ATTRIBUTES, OPEN_EXISTING
+        if h in (None, wintypes.HANDLE(-1).value):
+            raise ctypes.WinError()
+        try:
+            v = int(ts * 10_000_000) + 116444736000000000  # 100ns ticks since 1601
+            ft = wintypes.FILETIME(v & 0xFFFFFFFF, v >> 32)
+            if not k32.SetFileTime(h, ctypes.byref(ft), None, None):
+                raise ctypes.WinError()
+        finally:
+            k32.CloseHandle(h)
+
+
+def created_time(s):
+    """A file's 'Date Created' from os.stat, or '' where the system doesn't keep one."""
+    if hasattr(s, 'st_birthtime'):
+        return s.st_birthtime
+    return s.st_ctime if WINDOWS else ''  # on Windows st_ctime is the creation time
 
 
 def set_times(path, ts_m, ts_c):
@@ -652,6 +816,24 @@ def set_times(path, ts_m, ts_c):
     os.utime(path, (s.st_atime, ts_m))
     if ts_c not in ('', None):
         set_created(path, float(ts_c))
+
+
+def hide(path):
+    """The leading dot hides it on Mac and Linux; Windows needs the hidden flag."""
+    try:
+        if WINDOWS:
+            ctypes.windll.kernel32.SetFileAttributesW(path, 0x2)  # FILE_ATTRIBUTE_HIDDEN
+        elif hasattr(os, 'chflags'):
+            os.chflags(path, stat.UF_HIDDEN)
+    except Exception:
+        pass
+
+
+def drive_total(mnt):
+    try:
+        return shutil.disk_usage(mnt).total
+    except OSError:
+        return 0
 
 
 def fsync_append(fh, line):
@@ -667,9 +849,9 @@ def open_journal(path):
             f.seek(-1, os.SEEK_END)
             torn = f.read(1) != b'\n'
         if torn:
-            with open(path, 'a') as f:
+            with open(path, 'a', encoding='utf-8') as f:
                 fsync_append(f, '')
-    return open(path, 'a')
+    return open(path, 'a', encoding='utf-8')
 
 
 # =========================================================== drive health check
@@ -696,17 +878,13 @@ CHECK_TIMES = os.path.join(CACHE_HOME, 'check-times.json')
 
 def _check_key(mnt):
     """Identify a drive by name and size, to remember how long its check takes."""
-    try:
-        v = os.statvfs(mnt)
-        size = v.f_blocks * v.f_frsize
-    except OSError:
-        size = 0
-    return f'{os.path.basename(mnt)}|{size}', size
+    size = drive_total(mnt)
+    return f'{volume_label(mnt)}|{size}', size
 
 
 def _check_times():
     try:
-        with open(CHECK_TIMES) as f:
+        with open(CHECK_TIMES, encoding='utf-8') as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
@@ -717,18 +895,103 @@ def _save_check_time(key, secs):
     times[key] = round(secs, 1)
     try:
         os.makedirs(CACHE_HOME, exist_ok=True)
-        with open(CHECK_TIMES + '.tmp', 'w') as f:
+        with open(CHECK_TIMES + '.tmp', 'w', encoding='utf-8') as f:
             json.dump(times, f, indent=1)
         os.replace(CHECK_TIMES + '.tmp', CHECK_TIMES)
     except OSError:
         pass
 
 
+# Linux and Windows: a read-only check with the system's own tool. It needs admin rights,
+# so without them voto-sort says how to run it, and carries on.
+LINUX_CHECK = {'msdos': (['fsck.fat', 'fsck.vfat', 'dosfsck'], '-n', '-a', 'dosfstools'),
+               'exfat': (['fsck.exfat'], '-n', '-y', 'exfatprogs'),
+               'ntfs': (['ntfsfix'], '-n', '', 'ntfs-3g')}
+
+
+def _is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin()) if WINDOWS else os.geteuid() == 0
+    except Exception:
+        return False
+
+
+def _check_cmd(mnt, dev, fs):
+    """(command to run, how to check by hand, how to repair by hand, why it can't run now or '')"""
+    if WINDOWS:
+        drive = mnt.rstrip('\\')
+        why = '' if _is_admin() else 'needs a terminal opened as administrator'
+        return ['chkdsk', drive], f'chkdsk {drive}', f'chkdsk {drive} /f', why
+    tools, check, fix, pkg = LINUX_CHECK.get(fs, ([], '', '', ''))
+    if not tools:
+        return None, '', '', f'no checker for {fs_name(fs)} drives'
+    tool = next((t for t in tools if shutil.which(t) or os.path.exists('/sbin/' + t)), None)
+    by_hand = f'sudo {tools[0]} {check} {dev}'
+    repair = f'sudo umount {dev} && sudo {tools[0]} {fix} {dev}' if fix else ''
+    if not tool:
+        return None, by_hand, repair, f'install {pkg} first'
+    if not os.access(dev, os.R_OK):
+        return None, by_hand, repair, 'needs admin rights'
+    return [shutil.which(tool) or '/sbin/' + tool, check, dev], by_hand, repair, ''
+
+
+def _health_other(folder, mnt, dev, fs, repair, label):
+    cmd, by_hand, fix_by_hand, why = _check_cmd(mnt, dev, fs)
+    if repair:  # never repair automatically here: show the command instead
+        return Health('unavailable', text=fix_by_hand)
+    if why:
+        warn(f'Skipping the drive check: {why}')
+        if by_hand:
+            note(f'To check it yourself: {by_hand}')
+        return Health('unavailable', text=by_hand)
+    sync()
+    drive_key, size = _check_key(mnt)
+    spin = Spinner(label or 'Checking drive')
+    spin.est = _check_times().get(drive_key) or max(5.0, size / 1e12 * 70)
+    spin.hint = "don't unplug it"
+    kw = {'encoding': 'oem'} if WINDOWS else {}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            errors='replace', stdin=subprocess.DEVNULL, **kw)
+    q = queue.Queue()
+    threading.Thread(target=lambda: [q.put(l) for l in proc.stdout] and None, daemon=True).start()
+    lines = []
+    while True:
+        try:
+            lines.append(q.get(timeout=0.1).rstrip('\n'))
+        except queue.Empty:
+            if proc.poll() is not None and q.empty():
+                break
+        spin.tick()
+    text = '\n'.join(lines)
+    if proc.returncode == 0:
+        _save_check_time(drive_key, time.time() - spin.t0)
+        spin.finish(True, 'Drive is healthy')
+        return Health('ok', text=text)
+    # Linux marks a FAT drive 'dirty' while it is mounted, so a check of a mounted drive
+    # always mentions it: that alone is not a problem.
+    noise = re.compile(r'^\s*$|^fsck|^exfatprogs|^Checking|^Reading|^Starting|^/dev/|files?,|clusters|'
+                       r'^Leaving|dirty bit|not properly unmounted|data may be corrupt|^\s*\d+\) ', re.I)
+    issues = [l.strip() for l in lines if not noise.search(l)][-20:]
+    if LINUX and proc.returncode == 1 and not issues:
+        _save_check_time(drive_key, time.time() - spin.t0)
+        spin.finish(True, 'Drive is healthy')
+        return Health('ok', text=text)
+    issues = issues or [f'exit code {proc.returncode}']
+    if proc.returncode in ((1, 4) if LINUX else (1, 2, 3)):
+        _save_check_time(drive_key, time.time() - spin.t0)
+        spin.finish(False, f'Found {plural(len(issues), "problem")} on the drive')
+        return Health('issues', issues, text + ('\n' + fix_by_hand if fix_by_hand else ''))
+    spin.finish(False, 'Health check reported an error')
+    return Health('failed', text=text)
+
+
 def health_check(folder, repair=False, label=None):
-    """Run macOS's disk check (or repair) with a live spinner."""
+    """Run the system's disk check (or repair, on macOS) with a progress bar."""
     mnt, dev, fs = volume_of(folder)
     if is_internal(mnt):
         return Health('internal')
+    if not MAC:
+        return _health_other(folder, mnt, dev, fs, repair, label)
     cmd = ['diskutil', 'repairVolume' if repair else 'verifyVolume', mnt]
     drive_key, size = _check_key(mnt)
     spin = Spinner(label or ('Repairing the drive' if repair else 'Checking drive'))
@@ -824,6 +1087,114 @@ def _gps(ex):
         return None
 
 
+# A small built-in EXIF reader, so no extra library is needed on any system.
+# It finds the EXIF block in JPEG, HEIC, PNG and TIFF/DNG files and reads the few tags used here.
+_TIFF_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+
+
+def _tiff_ifd(d, base, off, e):
+    out = {}
+    if off <= 0 or base + off + 2 > len(d):
+        return out
+    n = struct.unpack(e + 'H', d[base + off:base + off + 2])[0]
+    for k in range(min(n, 512)):
+        p = base + off + 2 + 12 * k
+        if p + 12 > len(d):
+            break
+        tag, typ, cnt = struct.unpack(e + 'HHI', d[p:p + 8])
+        size = _TIFF_SIZES.get(typ, 0) * cnt
+        if not size or size > 1 << 20:
+            continue
+        vp = p + 8 if size <= 4 else base + struct.unpack(e + 'I', d[p + 8:p + 12])[0]
+        raw = d[vp:vp + size]
+        if len(raw) < size:
+            continue
+        if typ == 2:
+            val = raw.split(b'\0')[0].decode('latin-1')
+        elif typ == 3:
+            val = struct.unpack(e + '%dH' % cnt, raw)
+        elif typ in (4, 9):
+            val = struct.unpack(e + ('%dI' if typ == 4 else '%di') % cnt, raw)
+        elif typ in (5, 10):
+            v = struct.unpack(e + ('%dI' if typ == 5 else '%di') % (2 * cnt), raw)
+            val = tuple(v[i] / v[i + 1] if v[i + 1] else 0.0 for i in range(0, len(v), 2))
+        else:
+            val = raw
+        out[tag] = val
+    return out
+
+
+def _find_tiff(d):
+    """Where the EXIF (TIFF) block starts in the first part of a file, or -1."""
+    if d[:4] in (b'II*\x00', b'MM\x00*'):
+        return 0
+    for marker in (b'Exif\x00\x00', b'eXIf'):
+        i = d.find(marker)
+        while i >= 0:
+            base = i + len(marker) + (4 if marker == b'eXIf' else 0)
+            if d[base:base + 4] in (b'II*\x00', b'MM\x00*'):
+                return base
+            i = d.find(marker, i + 1)
+    return -1
+
+
+def _gps_from(g):
+    try:
+        if 2 not in g or 4 not in g:
+            return None
+        dms = lambda v: v[0] + v[1] / 60 + v[2] / 3600
+        lat, lon = dms(g[2]), dms(g[4])
+        if str(g.get(1, '')).upper().startswith('S'):
+            lat = -lat
+        if str(g.get(3, '')).upper().startswith('W'):
+            lon = -lon
+        if abs(lat) < 1e-6 and abs(lon) < 1e-6 or abs(lat) > 90 or abs(lon) > 180:
+            return None
+        return round(lat, 5), round(lon, 5)
+    except Exception:
+        return None
+
+
+def builtin_photo_meta(p):
+    """(date, source, model, gps, screenshot_hint), or None if nothing was found."""
+    try:
+        with open(p, 'rb') as f:
+            d = f.read(4 << 20)
+    except OSError:
+        return None
+    xmp = ''
+    i = d.find(b'<x:xmpmeta')
+    if i >= 0:
+        xmp = d[i:d.find(b'</x:xmpmeta>', i) + 12].decode('utf8', 'ignore')
+    base = _find_tiff(d)
+    ifd0 = sub = gps = {}
+    if base >= 0:
+        e = '<' if d[base:base + 2] == b'II' else '>'
+        try:
+            ifd0 = _tiff_ifd(d, base, struct.unpack(e + 'I', d[base + 4:base + 8])[0], e)
+            sub = _tiff_ifd(d, base, ifd0[0x8769][0], e) if 0x8769 in ifd0 else {}
+            gps = _tiff_ifd(d, base, ifd0[0x8825][0], e) if 0x8825 in ifd0 else {}
+        except (struct.error, IndexError, TypeError):
+            pass
+    if not ifd0 and not xmp:
+        return None
+    comment = sub.get(0x9286, b'')
+    shot = b'Screenshot' in (comment if isinstance(comment, bytes) else b'') or 'Screenshot' in xmp
+    model = str(ifd0.get(272, '')).strip('\x00 ')
+    date, src = None, 'none'
+    for tag, name in ((36867, 'exif:DateTimeOriginal'), (36868, 'exif:DateTimeDigitized')):
+        if isinstance(sub.get(tag), str) and parse_local(sub[tag]):
+            date, src = parse_local(sub[tag]), name
+            break
+    if date is None and isinstance(ifd0.get(306), str) and parse_local(ifd0[306]):
+        date, src = parse_local(ifd0[306]), 'exif:DateTime'
+    if date is None and xmp:
+        m = re.search(r'DateCreated[>="]+([0-9T:\-]+)', xmp)
+        if m and parse_local(m.group(1)):
+            date, src = parse_local(m.group(1)), 'xmp:DateCreated'
+    return date, src, model, _gps_from(gps), shot
+
+
 def photo_meta(p):
     """(date, source, model, gps, screenshot_hint)"""
     if Image is not None:
@@ -852,15 +1223,19 @@ def photo_meta(p):
                         d, src = parse_local(m.group(1)), 'xmp:DateCreated'
                 return d, src, model, gps, shot
         except Exception:
-            pass  # e.g. HEIC without a plugin: ask macOS
-    try:
-        out = subprocess.run(['sips', '-g', 'creation', p], capture_output=True, text=True, timeout=30).stdout
-        m = re.search(r'creation:\s*(.+)', out)
-        if m and parse_local(m.group(1)):
-            return parse_local(m.group(1)), 'sips:creation', '', None, False
-    except Exception:
-        pass
-    return None, 'none', '', None, False
+            pass  # e.g. HEIC without a plugin
+    found = builtin_photo_meta(p)
+    if found and found[0]:
+        return found
+    if MAC:  # last try: ask macOS
+        try:
+            out = subprocess.run(['sips', '-g', 'creation', p], capture_output=True, text=True, timeout=30).stdout
+            m = re.search(r'creation:\s*(.+)', out)
+            if m and parse_local(m.group(1)):
+                return parse_local(m.group(1)), 'sips:creation', '', None, False
+        except Exception:
+            pass
+    return found or (None, 'none', '', None, False)
 
 
 def _find_atom(f, end, name):
@@ -934,12 +1309,12 @@ def run_paths(run):
 
 
 def load_meta(run):
-    return json.load(open(run_paths(run)['meta']))
+    return json.load(open(run_paths(run)['meta'], encoding='utf-8'))
 
 
 def save_meta(run, meta):
     p = run_paths(run)['meta']
-    with open(p + '.tmp', 'w') as fh:
+    with open(p + '.tmp', 'w', encoding='utf-8') as fh:
         json.dump(meta, fh, indent=1)
         fh.flush()
         os.fsync(fh.fileno())
@@ -951,12 +1326,12 @@ def load_run(run):
     p = run_paths(run)
     if not os.path.exists(p['meta']):
         raise Problem(f'{run} is not a voto-sort run folder.')
-    plan = list(csv.DictReader(open(p['plan'], newline=''))) if os.path.exists(p['plan']) else []
+    plan = list(csv.DictReader(open(p['plan'], newline='', encoding='utf-8'))) if os.path.exists(p['plan']) else []
     return run, p, load_meta(run), plan
 
 
 def write_csv(path, fields, rows):
-    with open(path + '.tmp', 'w', newline='') as fh:
+    with open(path + '.tmp', 'w', newline='', encoding='utf-8') as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction='ignore')
         w.writeheader()
         w.writerows(rows)
@@ -970,7 +1345,7 @@ def journal_state(path):
     state = {}
     if not os.path.exists(path):
         return state
-    for line in open(path):
+    for line in open(path, encoding='utf-8', errors='replace'):
         parts = line.rstrip('\n').split(' ', 2)
         if len(parts) < 2:
             continue
@@ -1078,7 +1453,7 @@ def scan(folder, health=None):
             d, src, kind, model, gps = file_meta(p, n, ext)
             row.update(sha256=h.hexdigest(), date=d.isoformat(sep=' ') if d else '', source=src,
                        kind=kind, model=model, lat=gps[0] if gps else '', lon=gps[1] if gps else '',
-                       orig_mtime=s.st_mtime, orig_crtime=getattr(s, 'st_birthtime', ''))
+                       orig_mtime=s.st_mtime, orig_crtime=created_time(s))
         except OSError as e:
             row.update(error=f'{e.strerror or e}')
         rows.append(row)
@@ -1099,7 +1474,7 @@ def scan(folder, health=None):
 
 
 def load_scan(run):
-    rows = list(csv.DictReader(open(run_paths(run)['scan'], newline='')))
+    rows = list(csv.DictReader(open(run_paths(run)['scan'], newline='', encoding='utf-8')))
     for r in rows:
         r['dt'] = dt.datetime.fromisoformat(r['date']) if r.get('date') else None
         r['size'] = int(r['size'])
@@ -1178,7 +1553,7 @@ def lookup_places(queries):
     cells = list(queries)
     os.makedirs(CACHE_HOME, exist_ok=True)
     path = os.path.join(CACHE_HOME, 'places.json')
-    cache = json.load(open(path)) if os.path.exists(path) else {}
+    cache = json.load(open(path, encoding='utf-8')) if os.path.exists(path) else {}
     key = lambda c: '%.2f,%.2f' % queries[c]
     todo = [c for c in sorted(set(cells)) if key(c) not in cache]
     if todo:
@@ -1206,11 +1581,11 @@ def lookup_places(queries):
                     bar.finish('stopped: the lookup service is not answering')
                     break
             if i % 20 == 0:
-                json.dump(cache, open(path, 'w'))
+                json.dump(cache, open(path, 'w', encoding='utf-8'))
             bar.update(i, c)
         else:
             bar.finish(f'{plural(len(todo), "place")} looked up')
-        json.dump(cache, open(path, 'w'))
+        json.dump(cache, open(path, 'w', encoding='utf-8'))
     return {c: cache[key(c)] for c in cells if key(c) in cache}
 
 
@@ -1359,7 +1734,7 @@ def build_plan(run, by='year', names='dated', screenshots=False, videos=False, d
     per = collections.Counter()
     for r in plan:
         sub = os.path.dirname(r['dst'])
-        per[sub] += fat_entries(os.path.basename(r['dst'])) + fat_entries('._' + os.path.basename(r['dst']))
+        per[sub] += fat_entries(os.path.basename(r['dst'])) + (fat_entries('._' + os.path.basename(r['dst'])) if MAC else 0)
     if by == 'flat':  # files staying behind still count
         moving = {r['src'] for r in plan}
         for n in os.listdir(folder):
@@ -1456,16 +1831,13 @@ def apply_moves(run, only=None, label='Sorting'):
 
     side = os.path.join(folder, SIDE, os.path.basename(run))
     os.makedirs(side, exist_ok=True)
-    try:  # the dot hides it on a Mac; the flag hides it on Windows too
-        os.chflags(os.path.join(folder, SIDE), stat.UF_HIDDEN)
-    except (OSError, AttributeError):
-        pass
+    hide(os.path.join(folder, SIDE))
     for k in ('plan', 'meta', 'report'):
         if os.path.exists(p[k]):
             shutil.copy2(p[k], side)
     for sub in sorted({os.path.dirname(r['dst']) for r in todo if os.path.dirname(r['dst'])}):
         os.makedirs(os.path.join(folder, sub), exist_ok=True)
-    os.sync()
+    sync()
 
     _Stop.requested = False
     old = signal.signal(signal.SIGINT, _on_sigint)
@@ -1482,23 +1854,23 @@ def apply_moves(run, only=None, label='Sorting'):
                     move_no_overwrite(src, dst)
                 except Exception as e:
                     fsync_append(j, f'FAIL {r["id"]} {e!r}')
-                    os.sync()
+                    sync()
                     raise Problem(f'moving {r["src"]} failed: {e}\n  {moved:,} files were moved before this, '
                                   'all logged. Run voto-sort again to continue, or undo.')
                 if os.path.lexists(src) or not os.path.isfile(dst) or os.path.getsize(dst) != int(r['size']):
-                    os.sync()
+                    sync()
                     raise Problem(f'after moving {r["src"]} the result does not look right. Stopped.')
                 fsync_append(j, f'DONE {r["id"]}')
                 moved += 1
                 if moved % BATCH == 0:
-                    os.sync()
+                    sync()
                 bar.update(moved, r['dst'])
     finally:
         signal.signal(signal.SIGINT, old)
-        os.sync()
+        sync()
         if os.path.exists(p['journal']):
             shutil.copy2(p['journal'], side)
-            os.sync()
+            sync()
     if _Stop.requested:
         bar.finish(f'paused after {moved:,}')
         raise Problem(f'paused safely after {moved:,} moves. Run voto-sort again to continue.')
@@ -1519,9 +1891,9 @@ def set_dates(run):
         ts = time.mktime(dt.datetime.fromisoformat(r['date']).timetuple())
         set_times(os.path.join(folder, r['dst']), ts, ts)
         if n % BATCH == 0:
-            os.sync()
+            sync()
         bar.update(n, r['dst'])
-    os.sync()
+    sync()
     bar.finish(f'{len(todo):,} files dated')
     meta['dates_done'] = time.time()
     save_meta(run, meta)
@@ -1556,7 +1928,7 @@ def verify(run, health=True):
             bad_files.append(f'changed  {path}')
     bar.finish(f'{len(plan) - len(bad_files):,}/{len(plan):,} identical')
     h = health_check(folder) if health else Health('skipped')
-    good = not bad_files and h.status in ('ok', 'internal', 'skipped')
+    good = not bad_files and h.status in ('ok', 'internal', 'skipped', 'unavailable')
     if good:
         meta['verified'] = time.time()
         save_meta(run, meta)
@@ -1567,9 +1939,13 @@ def remove_tree(path):
     """Delete a folder. On FAT drives macOS removes each file's ._ companion by itself,
     so a file that is already gone is fine."""
     def gone_ok(func, p, exc):
-        if not issubclass(exc[0], FileNotFoundError):
-            raise exc[1]
-    shutil.rmtree(path, onerror=gone_ok)
+        exc = exc if isinstance(exc, BaseException) else exc[1]
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=gone_ok)
+    else:
+        shutil.rmtree(path, onerror=gone_ok)
 
 
 def undo(run):
@@ -1592,16 +1968,16 @@ def undo(run):
                     set_times(src, float(r['orig_mtime']), r['orig_crtime'])
                 except Exception as e:
                     fsync_append(j, f'FAIL {r["id"]} undo {e!r}')
-                    os.sync()
+                    sync()
                     raise Problem(f'putting back {r["dst"]} failed: {e}. Run undo again to continue.')
                 fsync_append(j, f'UNDO-DONE {r["id"]}')
                 n += 1
                 if n % BATCH == 0:
-                    os.sync()
+                    sync()
                 bar.update(n, r['src'])
     finally:
         signal.signal(signal.SIGINT, old)
-        os.sync()
+        sync()
     bar.finish(f'{n:,} back where they were')
     dirs = set()
     for r in plan:
@@ -1611,16 +1987,16 @@ def undo(run):
             d = os.path.dirname(d)
     for sub in sorted(dirs, key=lambda d: d.count('/'), reverse=True):
         d = os.path.join(folder, sub)
-        if os.path.isdir(d) and all(x.startswith('.') for x in os.listdir(d)):
+        if os.path.isdir(d) and only_junk(d):
             remove_tree(d)
     for side in (SIDE,) + OLD_SIDES:  # the run's copy inside the folder is no longer needed
         top = os.path.join(folder, side)
         copy = os.path.join(top, os.path.basename(run))
         if os.path.isdir(copy):
             remove_tree(copy)
-        if os.path.isdir(top) and all(x.startswith('.') for x in os.listdir(top)):
+        if os.path.isdir(top) and only_junk(top):
             remove_tree(top)
-    os.sync()
+    sync()
     meta.pop('dates_done', None)
     meta.pop('verified', None)
     save_meta(run, meta)
@@ -1637,7 +2013,8 @@ def ask_path():
         raise Quit
     if raw[0] in '\'"' and raw[-1] == raw[0]:
         raw = raw[1:-1]
-    raw = re.sub(r'\\(.)', r'\1', raw)  # Terminal escapes spaces when you drag
+    if not WINDOWS:  # backslashes are part of Windows paths
+        raw = re.sub(r'\\(.)', r'\1', raw)  # Terminal escapes spaces when you drag
     return os.path.expanduser(raw.rstrip())
 
 
@@ -1646,10 +2023,12 @@ def wizard_health(folder):
     while True:
         h = health_check(folder)
         if h.status == 'internal':
-            ok("On the Mac's own disk, no drive check needed")
+            ok(f'On {OWN_DISK}, no drive check needed')
             return 'internal'
         if h.status == 'ok':
             return 'ok'
+        if h.status == 'unavailable':
+            return 'skipped'
         if h.status == 'busy':
             spot = 'mds' in h.holder or not h.holder
             if spot:
@@ -1671,6 +2050,12 @@ def wizard_health(folder):
             if len(h.issues) > 8:
                 note(f'· … and {len(h.issues) - 8} more')
             note("These are in the drive's own records, not in your photos.")
+            if not MAC:  # repairing needs the drive unmounted and admin rights: the person does it
+                if h.text.splitlines() and h.text.splitlines()[-1].startswith(('sudo', 'chkdsk')):
+                    note(f'To repair: {h.text.splitlines()[-1]}')
+                if choose('What now?', [{'label': 'Continue anyway'}, {'label': 'Stop'}]) == 1:
+                    raise Quit
+                return 'issues-ignored'
             c = choose('What now?', [
                 {'label': 'Repair them', 'desc': "recommended · macOS fixes only those records"},
                 {'label': 'Continue without repairing'},
@@ -1683,7 +2068,7 @@ def wizard_health(folder):
             for i in r.issues[:8]:
                 note('· ' + i)
             continue  # check again after the repair
-        bad('macOS could not check the drive:')
+        bad('The drive check did not work:')
         for line in h.text.strip().splitlines()[-4:]:
             note(line)
         c = choose('What now?', [{'label': 'Try again'}, {'label': 'Skip the health check'}, {'label': 'Stop'}])
@@ -1717,7 +2102,7 @@ def wizard_plan(run, summary):
         if by in ('event', 'location') and summary['gps']:
             queries = place_queries(rows)
             cache_path = os.path.join(CACHE_HOME, 'places.json')
-            cached = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
+            cached = json.load(open(cache_path, encoding='utf-8')) if os.path.exists(cache_path) else {}
             new = [c for c, q in queries.items() if '%.2f,%.2f' % q not in cached]
             if not new:  # all known from earlier runs: nothing is sent
                 places = lookup_places(queries)
@@ -1834,7 +2219,7 @@ def wizard(folder=None):
     du = shutil.disk_usage(folder)
     say()
     say(f'    {st("Folder", GREY)}  {st(folder, WHITE, bold=True)}')
-    drive = "Mac's own disk" if is_internal(mnt) else os.path.basename(mnt)
+    drive = OWN_DISK[0].upper() + OWN_DISK[1:] if is_internal(mnt) else volume_label(mnt)
     say(f'    {st("Drive ", GREY)}  {st(drive, WHITE)} {st("·", DARK)} {st(fs_name(fs), GREY)} '
         f'{st("·", DARK)} {st(human(du.free) + " free", GREY)}')
 
@@ -1881,7 +2266,7 @@ def wizard(folder=None):
     section('Health check')
     health = 'skipped'
     if is_internal(mnt):
-        ok("On the Mac's own disk, no drive check needed")
+        ok(f'On {OWN_DISK}, no drive check needed')
         health = 'internal'
     elif confirm('Check the drive is healthy first?', default=True, extra='recommended'):
         health = wizard_health(folder)
@@ -1896,7 +2281,7 @@ def wizard(folder=None):
     plan, test_first = wizard_plan(run, summary)
 
     while on_battery():
-        warn('The Mac is running on battery.')
+        warn(f'The {COMPUTER} is running on battery.')
         c = choose('Plug it in?', [{'label': 'Plugged in, check again', 'desc': 'recommended'},
                                    {'label': 'Continue on battery'}, {'label': 'Stop'}])
         if c == 1:
@@ -1909,8 +2294,8 @@ def wizard(folder=None):
         tf = test_batch_folder(plan)
         if tf:
             moved, left = apply_moves(run, only=tf, label=f'Test: {tf}')
-            ok(f'{plural(moved, "file")} moved into {tf}/ · opened in Finder')
-            subprocess.run(['open', os.path.join(folder, tf)], stderr=subprocess.DEVNULL)
+            shown = open_in_file_manager(os.path.join(folder, tf))
+            ok(f'{plural(moved, "file")} moved into {tf}/' + (f' · opened in {FILE_MANAGER}' if shown else ''))
             c = choose('How does it look?', [
                 {'label': 'Looks good, sort the rest'},
                 {'label': 'Undo the test batch'},
@@ -1967,7 +2352,7 @@ def cmd_apply(a):
     if not plan:
         raise Problem('no plan yet. Run: voto-sort plan RUN')
     if on_battery() and not a.allow_battery:
-        raise Problem('the Mac is on battery. Plug it in (or use --allow-battery).')
+        raise Problem(f'the {COMPUTER} is on battery. Plug it in (or use --allow-battery).')
     moved, left = apply_moves(run, only=a.only)
     if left:
         note(f'{left:,} still to go. Next: voto-sort apply "{run}"')
