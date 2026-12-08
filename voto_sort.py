@@ -64,7 +64,7 @@ try:
 except ImportError:  # optional: the built-in reader below handles JPEG, HEIC, PNG, TIFF
     Image = None
 
-VERSION = '2.2.1'
+VERSION = '2.2.2'
 try:
     START_CWD = os.getcwd()  # where the Terminal was when voto-sort started
 except OSError:
@@ -2629,6 +2629,17 @@ def undo(run):
                       'Undo that merge first. Nothing was changed.')
     folder = check_folder_ready(run, meta)
     keep_awake()
+    # Not a single moved file where this run put it (nor back at its old place)? Then a folder was
+    # most likely renamed or moved since. Stop before changing anything: going on would only bring
+    # back empty folders. (Some files missing is normal: those are reported, the rest go back.)
+    state = journal_state(p['journal'])
+    out = [r for r in plan if state.get(r['id']) in ('moved', 'start', 'undo-start')]
+    if out and not any(os.path.lexists(os.path.join(folder, r[k])) for r in out for k in ('dst', 'src')):
+        where = sorted({r['dst'].split('/')[0] for r in out if '/' in r['dst']})
+        where = merge_into(meta) or (', '.join(where[:3]) + (' …' if len(where) > 3 else '')) or 'the folder'
+        raise Problem(f'none of the {len(out):,} files of this run are where it put them '
+                      f'(in {os.path.join(folder, where)}). Was that folder renamed or moved? '
+                      'Give it its old name back, then undo again. Nothing was changed.')
     # From here on, files still sorted are an undo to finish (or files it had to leave), never
     # a sort to continue. Noted first, so it holds even if the drive is unplugged halfway.
     meta['undone'] = time.time()
@@ -3235,10 +3246,12 @@ def wizard_merge(folders=None, into=None):
         opts = [(default, f'A new folder: {os.path.basename(default)}', 'next to them · recommended')] \
             if len(sources) > 1 else [(default, f'Into {os.path.basename(default)} itself', 'recommended')]
         opts += [(s, f'Into {os.path.basename(s)}', 'the others join it') for s in sources if s != default]
-        opts += [(None, 'Somewhere else', 'type a name or drag a folder')]
+        opts += [(None, 'A new folder with another name', 'type the name · or drag in a folder')]
         pick = opts[choose('Merge into', [{'label': o[1], 'desc': o[2]} for o in opts])][0]
         if pick is None:
-            say(f'  {st("?", ACCENT, bold=True)} {st("Folder name, or drag a folder", WHITE, bold=True)}')
+            here = os.path.commonpath(sources) if len(sources) > 1 else os.path.dirname(sources[0])
+            say(f'  {st("?", ACCENT, bold=True)} {st("Name of the new folder", WHITE, bold=True)} '
+                f'{st(f"(made in {os.path.basename(here) or here}) · or drag in a folder", GREY)}')
             raw = input(f'  {st("❯", ACCENT, bold=True)} ').strip()
             if not raw:
                 continue

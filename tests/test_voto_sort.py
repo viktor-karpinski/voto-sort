@@ -758,6 +758,21 @@ class Merge(unittest.TestCase):
         self.assertEqual(dirs(), before)
         self.assertTrue(os.path.isfile(os.path.join(self.sources[0], '.voto-sort', 'iphone5-old', 'plan.csv')))
 
+    def test_undo_after_the_folder_was_renamed_changes_nothing(self):
+        run, out = self.merged()
+        photos, renamed = os.path.join(self.media, 'Photos'), os.path.join(self.media, 'iphones')
+        os.rename(photos, renamed)
+        after = self.files_now()
+        out = self.run_tool('undo', run, code=1)
+        self.assertIn('Was that folder renamed or moved?', out)
+        self.assertIn('Photos', out)
+        self.assertEqual(self.files_now(), after)
+        self.assertFalse(os.path.exists(self.sources[0]))  # no empty folders brought back
+        self.assertNotIn('undone', json.load(open(os.path.join(run, 'run.json'), encoding='utf-8')))
+        os.rename(renamed, photos)  # its old name back: undo works
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), self.before)
+
     def test_refuses_what_cannot_be_merged(self):
         a, b, c = self.sources
         out = self.run_tool('scan', a, os.path.join(a, 'Screenshots'), '--no-health', code=1)
