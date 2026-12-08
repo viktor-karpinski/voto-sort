@@ -15,9 +15,11 @@ jobs:
         include:
           - { os: ubuntu-24.04,   python: '3.9' }   # newer Ubuntu images have no 3.9
           - { os: ubuntu-latest,  python: '3.13' }
+          - { os: ubuntu-latest,  python: '3.15' }
           - { os: windows-latest, python: '3.9' }
           - { os: windows-latest, python: '3.13' }
-          - { os: macos-latest,   python: '3.13' }  # macOS's own Python is 3.9: tested by hand
+          - { os: windows-latest, python: '3.15' }
+          - { os: macos-latest,   python: '3.15' }  # macOS's own Python is 3.9: tested by hand
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
