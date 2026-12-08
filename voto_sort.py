@@ -1092,8 +1092,11 @@ def _health_other(folder, mnt, dev, fs, repair, label):
 
 
 def _inside(path, mnt):
-    path = os.path.realpath(path) if path else ''
-    return bool(path) and (path == mnt or path.startswith(mnt.rstrip('/') + '/'))
+    """Is path the drive at mnt, or inside it? (Any system: C:\\ and /Volumes/X alike.)"""
+    if not path:
+        return False
+    path, mnt = (os.path.normcase(os.path.realpath(p)) for p in (path, mnt))
+    return path == mnt or path.startswith(mnt.rstrip(os.sep) + os.sep)
 
 
 def health_check(folder, repair=False, label=None):
