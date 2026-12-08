@@ -62,6 +62,18 @@ voto-sort "/Volumes/MY DRIVE/Photos"
 
 Or run `voto-sort` and drag a folder in. `↑↓` move · `enter` pick · `space` tick · `ctrl-c` pause.
 
+### Merge folders
+
+```bash
+voto-sort -m "/Volumes/MY DRIVE/iphone5" "/Volumes/MY DRIVE/iphone11" "/Volumes/MY DRIVE/latest"
+```
+
+Everything inside them, subfolders too, goes into one sorted folder: a new `Photos` next to them,
+or one of them (you pick, or `--into FOLDER`). Exact copies across all of them go to `Duplicates/`,
+nothing is deleted. Folders the merge empties are removed at the end; anything else stays as it is
+(other files, folders that were empty already, app libraries like a Photos library, recycle bins).
+Same safety steps as a normal sort, and one undo puts every file back in its old folder.
+
 The drive check needs admin rights on Linux (`sudo`) and Windows (administrator terminal).
 Without them it's skipped, with the command to run it yourself.
 
@@ -69,6 +81,7 @@ Without them it's skipped, with the command to run it yourself.
 
 ```
 voto-sort scan   FOLDER [--no-health]
+voto-sort scan   FOLDER FOLDER ... [--into FOLDER]      (a merge)
 voto-sort plan   RUN [--by year|month|event|location|flat] [--names dated|compact|keep]
                      [--screenshots] [--videos] [--duplicates] [--places]
 voto-sort apply  RUN [--only FOLDER]

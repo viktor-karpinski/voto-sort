@@ -448,6 +448,315 @@ class Recovery(Dump, unittest.TestCase):
                          [n for n in before if not n.startswith(b'.')])
 
 
+class Merge(unittest.TestCase):
+    """voto-sort -m: several folders, each with subfolders, into one sorted folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.join(self.tmp.name, 'home')
+        os.makedirs(self.home)
+        self.drive = tempfile.TemporaryDirectory(dir=os.environ.get('VOTO_TEST_DIR') or None)
+        self.media = os.path.join(self.drive.name, 'Media')
+        a, b, c = (os.path.join(self.media, n) for n in ('iphone5', 'iphone11', 'latest'))
+        for d in (a, b, c):
+            os.makedirs(d)
+        t = dt.datetime(2019, 3, 1, 12)
+        # iphone5: sorted the old way, loose dated files + subfolders + an earlier run's notes
+        jpeg(os.path.join(a, '2019-03-01 120000 IMG_1.JPG'), t, salt=b'1')
+        os.makedirs(os.path.join(a, 'Screenshots'))
+        jpeg(os.path.join(a, 'Screenshots', '2020-01-01 090000 IMG_2.PNG.jpg'), dt.datetime(2020, 1, 1, 9),
+             model='', comment='Screenshot', salt=b'2')
+        os.makedirs(os.path.join(a, 'unknown-date'))
+        jpeg(os.path.join(a, 'unknown-date', 'received.jpg'), None, model='', salt=b'3')
+        os.makedirs(os.path.join(a, '.voto-sort', 'iphone5-old'))
+        write(os.path.join(a, '.voto-sort', 'iphone5-old', 'plan.csv'), 'id,src,dst\n')
+        write(os.path.join(a, '.DS_Store'), 'junk')
+        # iphone11: year folders, a copy of iphone5's photo, the same name with other content, a note
+        os.makedirs(os.path.join(b, '2019'))
+        jpeg(os.path.join(b, '2019', '2019-03-01 120000 IMG_1.JPG'), t, salt=b'1')       # exact copy
+        os.makedirs(os.path.join(b, '2021'))
+        jpeg(os.path.join(b, '2021', '2021-06-01 100000 IMG_7.JPG'), dt.datetime(2021, 6, 1, 10), salt=b'7')
+        write(os.path.join(b, 'notes.txt'), 'not a photo: stays')
+        # latest: an earlier Duplicates folder and a same-named, different photo
+        os.makedirs(os.path.join(c, '2021'))
+        jpeg(os.path.join(c, '2021', '2021-06-01 100000 IMG_7.JPG'), dt.datetime(2021, 6, 1, 10), salt=b'other')
+        os.makedirs(os.path.join(c, 'Duplicates'))
+        jpeg(os.path.join(c, 'Duplicates', 'IMG_7 2.JPG'), dt.datetime(2021, 6, 1, 10), salt=b'7')  # copy
+        mov(os.path.join(c, 'IMG_9.MOV'), dt.datetime(2022, 2, 2, 22))
+        self.sources = [a, b, c]
+        self.before = self.files_now()
+        self.env = dict(os.environ, HOME=self.home, USERPROFILE=self.home, NO_COLOR='1',
+                        PYTHONIOENCODING='utf-8')
+
+    def tearDown(self):
+        self.drive.cleanup()
+        self.tmp.cleanup()
+
+    run_tool = Dump.run_tool
+    plan_rows = Dump.plan_rows
+
+    def the_run(self):
+        """The newest run (by when it was made: names like Media-… and merge-… sort apart)."""
+        runs = os.path.join(self.home, 'voto-sort-runs')
+        made = lambda r: json.load(open(os.path.join(runs, r, 'run.json'), encoding='utf-8'))['created']
+        return os.path.join(runs, max(os.listdir(runs), key=made))
+
+    def files_now(self):
+        """{path inside Media: fingerprint} of every visible file."""
+        out = {}
+        for root, dirs, files in os.walk(self.media):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            for n in files:
+                if not n.startswith('.'):
+                    p = os.path.join(root, n)
+                    out[os.path.relpath(p, self.media).replace(os.sep, '/')] = sha(p)
+        return out
+
+    def merged(self, *extra):
+        self.run_tool('scan', *self.sources, '--no-health', *extra)
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year', '--screenshots', '--duplicates')
+        out = self.run_tool('apply', run, '--allow-battery')
+        return run, out
+
+    def test_merge_sort_check_undo(self):
+        run, out = self.merged()
+        now = self.files_now()
+        self.assertIn('Photos/2019/2019-03-01 120000 IMG_1.JPG', now)
+        self.assertIn('Photos/Screenshots/2020/2020-01-01 090000 IMG_2.PNG.jpg', now)
+        self.assertIn('Photos/unknown-date/received.jpg', now)
+        self.assertIn('Photos/2022/2022-02-02 220000 IMG_9.MOV', now)
+        # the same name with other content: both kept, one with (2)
+        self.assertIn('Photos/2021/2021-06-01 100000 IMG_7.JPG', now)
+        self.assertIn('Photos/2021/2021-06-01 100000 IMG_7 (2).JPG', now)
+        # exact copies across the phones: one stays, the others are set aside, nothing deleted
+        dupes = [k for k in now if k.startswith('Photos/Duplicates/')]
+        self.assertEqual(len(dupes), 2, now)
+        self.assertNotIn('Photos/Duplicates/IMG_7 2.JPG', [k for k in now if '/2021/' in k])
+        self.assertEqual(sorted(now.values()), sorted(self.before.values()))
+        # emptied folders are gone (an earlier run's notes with them); one with a note stays
+        self.assertFalse(os.path.exists(self.sources[0]))
+        self.assertFalse(os.path.exists(self.sources[2]))
+        self.assertEqual([n for n in os.listdir(self.sources[1]) if not n.startswith('.')], ['notes.txt'])
+        self.assertIn('iphone11 stays', out)
+        self.assertTrue(os.path.isdir(os.path.join(self.media, '.voto-sort')))
+        self.run_tool('dates', run)
+        self.assertIn('Everything checks out', self.run_tool('verify', run, '--no-health'))
+
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), self.before)
+        self.assertFalse(os.path.exists(os.path.join(self.media, 'Photos')))
+        self.assertFalse(os.path.exists(os.path.join(self.media, '.voto-sort')))
+
+    def test_into_one_of_them(self):
+        run, out = self.merged('--into', self.sources[1])
+        now = self.files_now()
+        self.assertIn('iphone11/2019/2019-03-01 120000 IMG_1.JPG', now)  # was there: stays
+        self.assertIn('iphone11/2022/2022-02-02 220000 IMG_9.MOV', now)
+        self.assertIn('iphone11/notes.txt', now)
+        moved = {r['src'] for r in self.plan_rows(run)}
+        self.assertNotIn('iphone11/2019/2019-03-01 120000 IMG_1.JPG', moved)
+        self.assertNotIn('iphone11/2021/2021-06-01 100000 IMG_7.JPG', moved)
+        self.assertFalse(os.path.exists(self.sources[0]))
+        self.assertEqual(sorted(now.values()), sorted(self.before.values()))
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), self.before)
+
+    def test_a_test_batch_inside_the_merge_folder(self):
+        self.run_tool('scan', *self.sources, '--no-health')
+        run = self.the_run()
+        out = self.run_tool('plan', run, '--by', 'year')
+        self.assertIn('Photos/', out)
+        self.run_tool('apply', run, '--allow-battery', '--only', '2022')
+        now = self.files_now()
+        self.assertIn('Photos/2022/2022-02-02 220000 IMG_9.MOV', now)
+        self.assertEqual(sum(1 for k in now if k.startswith('Photos/')), 1)
+        self.assertTrue(os.path.isdir(self.sources[0]))  # not finished: nothing is removed yet
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), self.before)
+
+    def test_earlier_runs_wait_for_the_merge_to_be_undone(self):
+        a = self.sources[0]
+        jpeg(os.path.join(a, 'IMG_5.JPG'), dt.datetime(2018, 5, 5, 5), salt=b'5')
+        self.run_tool('scan', a, '--no-health')
+        first = self.the_run()
+        self.run_tool('plan', first, '--by', 'year')
+        self.run_tool('apply', first, '--allow-battery')
+        before = self.files_now()
+        run, out = self.merged()
+        self.assertIn('merged later', self.run_tool('runs'))
+        self.assertIn('Undo that merge first', self.run_tool('undo', first, code=1))
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), before)
+        self.run_tool('undo', first)  # now it can
+        self.assertIn('iphone5/IMG_5.JPG', self.files_now())
+
+    def test_runs_from_before_drive_ids_are_marked_too(self):
+        self.run_tool('scan', self.sources[2], '--no-health')
+        first = self.the_run()
+        self.run_tool('plan', first, '--by', 'year')
+        self.run_tool('apply', first, '--allow-battery')
+        Dump.edit_meta(self, first, drive_id=None, tool='voto-sort 2.0')  # 2.0 kept no drive id
+        run, out = self.merged()
+        self.assertIn('Undo that merge first', self.run_tool('undo', first, code=1))
+
+    def test_a_merge_is_unfinished_until_its_folders_are_tidied(self):
+        import voto_sort as v
+        meta = {'merge': {'sources': ['a'], 'into': 'Photos'}, 'dates_done': 1}
+        self.assertTrue(v.unfinished(meta, [1, 2], 2))
+        meta['tidied'] = []
+        self.assertFalse(v.unfinished(meta, [1, 2], 2))
+        self.assertFalse(v.unfinished({'dates_done': 1}, [1, 2], 2))  # not a merge: nothing to tidy
+
+    def test_libraries_and_recycle_bins_are_left_alone(self):
+        b = self.sources[1]
+        lib = os.path.join(b, 'Photos Library.photoslibrary', 'originals')
+        os.makedirs(os.path.join(lib, '0'))
+        os.makedirs(os.path.join(lib, '1'))  # empty, and must stay so
+        jpeg(os.path.join(lib, '0', 'ABCD.jpeg'), dt.datetime(2019, 1, 1), salt=b'lib')
+        os.makedirs(os.path.join(b, '$RECYCLE.BIN'))
+        jpeg(os.path.join(b, '$RECYCLE.BIN', 'deleted.jpg'), dt.datetime(2019, 1, 2), salt=b'bin')
+        self.before = self.files_now()
+        run, out = self.merged()
+        self.assertTrue(os.path.isfile(os.path.join(lib, '0', 'ABCD.jpeg')))
+        self.assertTrue(os.path.isdir(os.path.join(lib, '1')))
+        self.assertTrue(os.path.isfile(os.path.join(b, '$RECYCLE.BIN', 'deleted.jpg')))
+        self.assertFalse(any('ABCD' in r['src'] or 'deleted' in r['src'] for r in self.plan_rows(run)))
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), self.before)
+
+    def test_folders_empty_before_stay_and_undo_brings_everything_back(self):
+        a, b, c = self.sources
+        os.makedirs(os.path.join(a, 'To print'))
+        os.makedirs(os.path.join(c, 'Trip', 'keep'))
+        dirs = lambda: sorted(os.path.relpath(d, self.media) for d, _, _ in os.walk(self.media))
+        before_dirs = dirs()
+        run, out = self.merged()
+        self.assertTrue(os.path.isdir(os.path.join(a, 'To print')))  # not emptied by the merge: stays
+        self.assertTrue(os.path.isdir(os.path.join(c, 'Trip', 'keep')))
+        self.assertFalse(os.path.exists(os.path.join(a, 'Screenshots')))  # emptied by it: gone
+        self.assertIn('iphone5 stays', out)
+        self.assertIn('To print/', out)
+        self.run_tool('undo', run)
+        self.assertEqual(self.files_now(), self.before)
+        self.assertEqual(dirs(), before_dirs)  # every folder, the earlier run's .voto-sort notes too
+        self.assertTrue(os.path.isfile(os.path.join(a, '.voto-sort', 'iphone5-old', 'plan.csv')))
+
+    def test_undo_goes_on_when_a_folder_cannot_come_back(self):
+        run, out = self.merged()
+        a = self.sources[0]
+        self.assertFalse(os.path.exists(a))
+        write(a, 'a file where the folder was')
+        out = self.run_tool('undo', run, code=1)
+        self.assertIn('cannot be made again', out)
+        now = self.files_now()
+        self.assertIn('iphone11/2021/2021-06-01 100000 IMG_7.JPG', now)  # the others are back
+        self.assertIn('latest/IMG_9.MOV', now)
+
+    def test_a_merge_that_moved_nothing_does_not_block_earlier_runs(self):
+        self.run_tool('scan', self.sources[2], '--no-health')
+        first = self.the_run()
+        self.run_tool('plan', first, '--by', 'year')
+        self.run_tool('apply', first, '--allow-battery')
+        self.run_tool('scan', *self.sources, '--no-health')
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year')
+        Dump.edit_meta(self, first, merged_into=os.path.basename(run))  # stopped right after marking
+        self.assertIn('Nothing to undo', self.run_tool('undo', run))
+        self.run_tool('undo', first)
+
+    def test_earlier_merges_and_sorts_around_a_folder_are_marked(self):
+        a, b, c = self.sources
+        self.run_tool('scan', a, '--into', a, '--no-health')  # an earlier merge into iphone5 itself
+        m1 = self.the_run()
+        self.run_tool('plan', m1, '--by', 'year')
+        self.run_tool('apply', m1, '--allow-battery')
+        jpeg(os.path.join(self.media, 'loose.jpg'), dt.datetime(2017, 7, 7), salt=b'loose')
+        self.before['loose.jpg'] = sha(os.path.join(self.media, 'loose.jpg'))
+        self.run_tool('scan', self.media, '--no-health')  # a sort of Media makes Media/2017
+        around = self.the_run()
+        self.run_tool('plan', around, '--by', 'year')
+        self.run_tool('apply', around, '--allow-battery')
+        self.run_tool('scan', a, os.path.join(self.media, '2017'), '--into', a, '--no-health')
+        m2 = self.the_run()
+        self.run_tool('plan', m2, '--by', 'year')
+        self.run_tool('apply', m2, '--allow-battery')
+        self.assertIn('Undo that merge first', self.run_tool('undo', m1, code=1))
+        self.assertIn('Undo that merge first', self.run_tool('undo', around, code=1))
+        self.run_tool('undo', m2)
+        self.run_tool('undo', around)
+        self.run_tool('undo', m1)
+        self.assertEqual(self.files_now(), self.before)
+
+    def test_into_one_of_them_keeps_the_copy_already_there(self):
+        a, b, c = self.sources
+        jpeg(os.path.join(c, 'IMG_1.JPG'), dt.datetime(2019, 3, 1, 12), salt=b'1')  # copy, other name
+        self.run_tool('scan', b, c, '--into', b, '--no-health')
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year', '--duplicates')
+        moved = {r['src']: r['dst'] for r in self.plan_rows(run)}
+        self.assertNotIn('iphone11/2019/2019-03-01 120000 IMG_1.JPG', moved)  # stays where it is
+        self.assertTrue(moved['latest/IMG_1.JPG'].startswith('iphone11/Duplicates/'))
+
+    def test_into_a_source_spelled_another_way(self):
+        other = os.path.join(self.media, 'IPHONE11')
+        if not os.path.isdir(other):
+            self.skipTest('this file system tells upper and lower case apart')
+        import voto_sort as v
+        setup = v.merge_setup(self.sources, other)
+        self.assertEqual(setup['into'], 'iphone11')
+
+    def test_the_guided_merge_continues_a_stopped_one(self):
+        import voto_sort as v
+        from unittest import mock
+        target = os.path.join(self.media, 'All')
+        runs = os.path.join(self.home, 'voto-sort-runs')
+        for stop in ('partway', 'before dates'):
+            with self.subTest(stop=stop):
+                self.run_tool('scan', *self.sources, '--into', target, '--no-health')
+                run = self.the_run()
+                self.run_tool('plan', run, '--by', 'year')
+                self.run_tool('apply', run, '--allow-battery', *(['--only', '2021'] if stop == 'partway' else []))
+                with mock.patch.multiple(v, RUNS_HOME=runs, OLD_RUNS_HOME=runs + '-old', CACHE_HOME=self.home,
+                                         on_battery=lambda: False, keep_awake=lambda: None,
+                                         choose=mock.Mock(return_value=0), confirm=mock.Mock(return_value=False),
+                                         say=lambda *a, **k: None), mock.patch.object(v.T, 'interactive', True):
+                    v.wizard_merge(self.sources, target)
+                meta = json.load(open(os.path.join(run, 'run.json'), encoding='utf-8'))
+                self.assertTrue(meta.get('dates_done'))
+                self.assertIn('tidied', meta)
+                self.assertFalse(os.path.exists(self.sources[0]))
+                self.run_tool('undo', run)
+                self.assertEqual(self.files_now(), self.before)
+
+    def test_refuses_what_cannot_be_merged(self):
+        a, b, c = self.sources
+        out = self.run_tool('scan', a, os.path.join(a, 'Screenshots'), '--no-health', code=1)
+        self.assertIn('Name only the outer one', out)
+        out = self.run_tool('scan', a, b, '--into', os.path.join(a, 'new'), '--no-health', code=1)
+        self.assertIn('which is being merged', out)
+        out = self.run_tool('scan', a, b, '--into', c, '--no-health', code=1)  # has files, not named
+        self.assertIn('already has files', out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, 'voto-sort-runs')))
+        self.assertEqual(self.files_now(), self.before)
+
+    def test_the_guided_merge_needs_a_terminal(self):
+        self.assertIn('needs a Terminal', self.run_tool('-m', *self.sources, code=1))
+
+    def test_default_target_and_dragged_paths(self):
+        import voto_sort as v
+        a, b, c = self.sources
+        self.assertEqual(v.default_target([a, b]), os.path.join(self.media, 'Photos'))
+        os.makedirs(os.path.join(self.media, 'Photos'))
+        write(os.path.join(self.media, 'Photos', 'x.txt'), 'taken')
+        self.assertEqual(v.default_target([a, b]), os.path.join(self.media, 'Photos 2'))
+        self.assertEqual(v.default_target([a]), a)  # one folder: sorted into itself
+        if os.name != 'nt':
+            self.assertEqual(v.split_dragged(r'/Volumes/MY\ SD/iphone5 /Volumes/MY\ SD/latest '),
+                             ['/Volumes/MY SD/iphone5', '/Volumes/MY SD/latest'])
+            self.assertEqual(v.split_dragged("'/a b/c' /d"), ['/a b/c', '/d'])
+
+
 class Libraries(unittest.TestCase):
     def test_refuses_photo_libraries(self):
         with tempfile.TemporaryDirectory() as d:

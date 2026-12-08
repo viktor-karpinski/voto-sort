@@ -6,9 +6,12 @@ voto-sort - put phone photos and videos back in the order you took them. Safely.
 The guided way (recommended):
     voto-sort "/Volumes/MY DRIVE/Photos"
     voto-sort                      then drag a folder into the window
+    voto-sort -m FOLDER FOLDER ... [--into FOLDER]
+                                   merge folders (and everything inside them) into one sorted folder
 
 Step by step (for scripts):
     voto-sort scan   FOLDER [--no-health]   read-only: health check, dates, fingerprints
+    voto-sort scan   FOLDER FOLDER ... [--into FOLDER]   the same, for a merge
     voto-sort plan   RUN [--by year|month|event|location|flat] [--names dated|compact|keep]
                          [--screenshots] [--videos] [--duplicates] [--places]
     voto-sort apply  RUN [--only FOLDER]    move files as planned (journaled, resumable)
@@ -61,7 +64,7 @@ try:
 except ImportError:  # optional: the built-in reader below handles JPEG, HEIC, PNG, TIFF
     Image = None
 
-VERSION = '2.1'
+VERSION = '2.2'
 try:
     START_CWD = os.getcwd()  # where the Terminal was when voto-sort started
 except OSError:
@@ -1693,14 +1696,130 @@ def file_sizes(folder, names):
     return sizes
 
 
-def scan(folder, health=None):
-    """Read every photo/video once: fingerprint + date + kind + camera + location. Read-only."""
+# Folders a merge never goes into: apps keep their own record of what is inside (moving a file
+# breaks them), and recycle bins hold what someone deleted.
+BUNDLES = set(LIBRARIES) | {'.app', '.bundle', '.framework', '.plugin', '.pkg', '.imovielibrary',
+                            '.fcpbundle', '.tvlibrary', '.musiclibrary', '.photosmigrationlibrary',
+                            '.theater', '.rcproject', '.dvdmedia', '.band'}
+SYSTEM_DIRS = {'$recycle.bin', 'recycler', 'system volume information', 'lost+found', 'found.000'}
+
+
+def left_alone(d, name):
+    """Is the folder name (inside d) one a merge must not go into?"""
+    low = name.lower()
+    return (name.startswith('.') or name in OLD_SIDES or low in SYSTEM_DIRS
+            or os.path.splitext(low)[1] in BUNDLES or os.path.islink(os.path.join(d, name))
+            or os.path.isfile(os.path.join(d, name, 'Contents', 'Info.plist')))  # any other macOS bundle
+
+
+def walk_media(root, sources, skipped=None):
+    """Every photo/video inside the source folders, at any depth, as paths relative to root
+    ('iphone5/2019/IMG_1.JPG'). Hidden folders (our own .voto-sort too), app libraries and recycle
+    bins are left out; skipped (a list) gets the visible ones of those."""
+    media, other = [], []
+    for s in sources:
+        for d, dirs, files in os.walk(os.path.join(root, s) if s else root):
+            keep = []
+            for x in sorted(dirs):
+                if not left_alone(d, x):
+                    keep.append(x)
+                elif skipped is not None and not x.startswith('.') and x not in OLD_SIDES:
+                    skipped.append(os.path.relpath(os.path.join(d, x), root).replace(os.sep, '/'))
+            dirs[:] = keep
+            for n in sorted(files):
+                p = os.path.join(d, n)
+                if n.startswith('.') or os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                rel = os.path.relpath(p, root).replace(os.sep, '/')
+                (media if os.path.splitext(n)[1].lower() in PHOTO_EXT | VIDEO_EXT else other).append(rel)
+    return media, other
+
+
+def _same_path(a, b):
+    """The same folder? Also when spelled in another case on a drive that ignores case (FAT, macOS)."""
+    if os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b)):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them is not there (yet)
+        return False
+
+
+def default_target(sources):
+    """One folder: itself. Several: a new folder Photos next to them (Photos 2, ... if that is taken)."""
+    if len(sources) == 1:
+        return sources[0]
+    base = os.path.commonpath(sources)
+    for name in ['Photos'] + [f'Photos {k}' for k in range(2, 100)]:
+        cand = os.path.join(base, name)
+        if not os.path.lexists(cand) or (os.path.isdir(cand) and only_junk(cand)):
+            return cand
+    raise Problem(f'pick a folder to merge into (--into): {base} has Photos 2 to 99 already.')
+
+
+def merge_setup(folders, into=None):
+    """Check a merge before anything is read. Returns {'root', 'sources', 'into'}: root holds them
+    all (the run works there); sources and into are relative to it, with / ('' is root itself)."""
+    srcs = []
+    for f in folders:
+        f = os.path.normpath(os.path.abspath(os.path.expanduser(f)))
+        if not os.path.isdir(f):
+            raise Problem(f'{f} is not a folder.')
+        refuse_libraries(f)
+        if not any(_same_path(f, s) for s in srcs):  # named twice is fine
+            srcs.append(f)
+    if not srcs:
+        raise Problem('name the folders to merge.')
+    mnt = volume_of(srcs[0])[0]
+    for s in srcs:
+        if volume_of(s)[0] != mnt:
+            raise Problem(f'{s} is on another drive than {srcs[0]}. Merging moves files, '
+                          'so the folders must all be on one drive.')
+    for a in srcs:
+        for b in srcs:
+            if a != b and _inside(a, b):
+                raise Problem(f'{a} is inside {b}. Name only the outer one: everything inside it is merged too.')
+    into = os.path.normpath(os.path.abspath(os.path.expanduser(into or default_target(srcs))))
+    same = [s for s in srcs if _same_path(into, s)]
+    if same:
+        into = same[0]  # spelled as the folder is (Windows: c:\x\photos is C:\X\Photos)
+    else:
+        for s in srcs:
+            if _inside(into, s):
+                raise Problem(f'{into} is inside {s}, which is being merged. '
+                              'Pick a new folder next to them, or one of them.')
+        if os.path.lexists(into):
+            if not os.path.isdir(into):
+                raise Problem(f'{into} is a file, not a folder.')
+            if not only_junk(into):
+                raise Problem(f'{os.path.basename(into)} already has files in it. Add it to the folders '
+                              'to merge, or pick a new name.')
+        parent = os.path.dirname(into)
+        if not os.path.isdir(parent):
+            raise Problem(f'{parent} is not there.')
+        if volume_of(parent)[0] != mnt:
+            raise Problem(f'{into} is on another drive. Merging moves files, so it has to be on the same '
+                          'drive as the folders.')
+    root = os.path.commonpath(srcs + [into])
+    rel = lambda x: '' if _same_path(x, root) else os.path.relpath(x, root).replace(os.sep, '/')
+    return {'root': root, 'sources': [rel(s) for s in srcs], 'into': rel(into)}
+
+
+def scan(folder, health=None, merge=None):
+    """Read every photo/video once: fingerprint + date + kind + camera + location. Read-only.
+    merge: {'sources', 'into'} from merge_setup; then folder is its root and subfolders are read too."""
     folder = os.path.abspath(folder)
     refuse_libraries(folder)
     mnt, dev, fs = volume_of(folder)
-    media, other, subdirs = list_media(folder)
-    if not media:
-        raise Problem('there are no photos or videos directly in this folder.')
+    if merge:
+        subdirs = []  # here: the folders left out (libraries, recycle bins)
+        media, other = walk_media(folder, merge['sources'], subdirs)
+        if not media:
+            raise Problem('there are no photos or videos in these folders.')
+    else:
+        media, other, subdirs = list_media(folder)
+        if not media:
+            raise Problem('there are no photos or videos directly in this folder.')
     sizes = file_sizes(folder, media)
     media = [n for n in media if n in sizes]  # a file deleted meanwhile is simply not there
     total = sum(sizes.values())
@@ -1708,7 +1827,8 @@ def scan(folder, health=None):
     rows, done = [], 0
     for n in media:
         p = os.path.join(folder, n)
-        ext = os.path.splitext(n)[1].lower()
+        base = n.rsplit('/', 1)[-1]
+        ext = os.path.splitext(base)[1].lower()
         row = {'name': n, 'size': sizes[n], 'error': ''}
         try:
             s = os.stat(p)
@@ -1717,8 +1837,8 @@ def scan(folder, health=None):
                 for chunk in iter(lambda: f.read(4 << 20), b''):
                     h.update(chunk)
                     done += len(chunk)
-                    bar.update(done, n)
-            d, src, kind, model, gps = file_meta(p, n, ext)
+                    bar.update(done, base)
+            d, src, kind, model, gps = file_meta(p, base, ext)
             row.update(sha256=h.hexdigest(), date=d.isoformat(sep=' ') if d else '', source=src,
                        kind=kind, model=model, lat=gps[0] if gps else '', lon=gps[1] if gps else '',
                        orig_mtime=s.st_mtime, orig_crtime=created_time(s))
@@ -1730,7 +1850,8 @@ def scan(folder, health=None):
 
     os.makedirs(RUNS_HOME, exist_ok=True)
     stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
-    base = os.path.join(RUNS_HOME, f'{re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.basename(folder))}-{stamp}')
+    label = 'merge-' + os.path.basename(os.path.normpath(os.path.join(folder, merge['into']))) if merge else os.path.basename(folder)
+    base = os.path.join(RUNS_HOME, f'{re.sub(r"[^A-Za-z0-9_-]+", "_", label)}-{stamp}')
     run, k = base, 2
     while True:  # two scans of same-named folders in the same second
         try:
@@ -1745,6 +1866,8 @@ def scan(folder, health=None):
             # changes with every macOS update (it names the system snapshot), and it cannot be swapped anyway
             'created': time.time(), 'health': health or 'skipped',
             'other_files': other, 'subfolders': subdirs}
+    if merge:
+        meta['merge'] = {'sources': merge['sources'], 'into': merge['into']}
     save_meta(run, meta)
     return run
 
@@ -1886,13 +2009,23 @@ def fat_entries(name):
 
 
 def new_name(r, names):
-    n = r['name']
+    n = r['name'].rsplit('/', 1)[-1]  # a merge reads subfolders: the name is the last part
     d = r['dt']
     if not d or names == 'keep' or DATE_PREFIX.match(n):
         return n
     if names == 'compact':
         return f'{d:%Y%m%d_%H%M%S}_{n}'
     return f'{d:%Y-%m-%d %H%M%S} {n}'
+
+
+def merge_into(meta):
+    """The folder a merge sorts into, relative to the run's folder ('' when not a merge)."""
+    return (meta.get('merge') or {}).get('into', '')
+
+
+def inner(dst, into):
+    """A planned path without the merge folder in front: the layout the person sees."""
+    return dst[len(into) + 1:] if into and dst.startswith(into + '/') else dst
 
 
 def make_events(items):
@@ -1931,9 +2064,13 @@ def build_plan(run, by='year', names='dated', screenshots=False, videos=False, d
     rows = [r for r in load_scan(run) if not r['error']]
     places = places or {}
 
-    # exact duplicates: keep the first, set the others aside
+    # exact duplicates: keep the first, set the others aside. A copy that an earlier sort already put
+    # in a Duplicates folder is the one to set aside again; in a merge into one of the folders, a copy
+    # that is already in it is the one to keep.
+    into = merge_into(meta)
+    outside = lambda r: bool(into) and not r['name'].startswith(into + '/')
     first = {}
-    for r in sorted(rows, key=lambda r: (r['dt'] is None, r['name'])):
+    for r in sorted(rows, key=lambda r: (r['dt'] is None, f'/{DUPES}/' in '/' + r['name'], outside(r), r['name'])):
         r['dup'] = r['sha256'] in first
         first.setdefault(r['sha256'], r)
 
@@ -1984,22 +2121,23 @@ def build_plan(run, by='year', names='dated', screenshots=False, videos=False, d
             return f'{y}/{safe_name(label_of(r))}' if label_of(r) else f'{y}/{NO_PLACE}'
         return y
 
+    join = lambda *parts: '/'.join(x for x in parts if x)
     taken, plan = set(), []
     for r in rows:
-        sub = folder_of(r)
+        sub = join(into, folder_of(r))
         base = new_name(r, names)
-        if sub == '' and base == r['name']:
+        if join(sub, base) == r['name']:
             continue  # nothing would change for this file
         stem, ext = os.path.splitext(base)
         cand, k = base, 2
-        key = lambda c: (sub + '/' + c).lower()
+        key = lambda c: join(sub, c).lower()
         while key(cand) in taken or (os.path.lexists(os.path.join(folder, sub, cand))
-                                     and os.path.join(sub, cand) != r['name']):
+                                     and join(sub, cand) != r['name']):
             cand, k = f'{stem} ({k}){ext}', k + 1
         if len(cand) > 255:
             raise Problem(f'new name too long for the drive: {cand}')
         taken.add(key(cand))
-        plan.append({'src': r['name'], 'dst': f'{sub}/{cand}' if sub else cand, 'size': r['size'],
+        plan.append({'src': r['name'], 'dst': join(sub, cand), 'size': r['size'],
                      'sha256': r['sha256'], 'date': r['date'], 'source': r['source'],
                      'orig_mtime': r['orig_mtime'], 'orig_crtime': r['orig_crtime']})
     plan.sort(key=lambda r: r['dst'].lower())
@@ -2033,17 +2171,17 @@ def build_plan(run, by='year', names='dated', screenshots=False, videos=False, d
     return plan, {'too_full': too_full, 'events': len(set(events.values()))}
 
 
-def show_preview(plan, folder):
+def show_preview(plan, folder, into=''):
     section('The new layout')
     tops = collections.OrderedDict()
     for r in plan:
-        parts = r['dst'].split('/')
+        parts = inner(r['dst'], into).split('/')
         top = parts[0] if len(parts) > 1 else '(renamed in place)'
         t = tops.setdefault(top, [0, set()])
         t[0] += 1
         if len(parts) > 2:
             t[1].add(parts[1])
-    say(f'    {st(os.path.basename(folder) + "/", WHITE, bold=True)}')
+    say(f'    {st(os.path.basename(os.path.normpath(os.path.join(folder, into))) + "/", WHITE, bold=True)}')
     items = list(tops.items())
     shown = items if len(items) <= 16 else items[:7] + [('…', None)] + items[-7:]
     for k, (name, t) in enumerate(shown):
@@ -2056,8 +2194,9 @@ def show_preview(plan, folder):
         shown_name = name if name.startswith('(') else name + '/'
         say(f'    {branch}{st(shown_name, MINT)}'
             f'{" " * max(1, 19 - len(shown_name))}{st(f"{t[0]:,}", WHITE)}{st(sub, GREY)}')
-    subs = sorted({'/'.join(r['dst'].split('/')[:2]) for r in plan if r['dst'].count('/') >= 2
-                   and r['dst'].split('/')[0] not in (SHOTS, VIDS, DUPES)})
+    rel = [inner(r['dst'], into) for r in plan]
+    subs = sorted({'/'.join(d.split('/')[:2]) for d in rel if d.count('/') >= 2
+                   and d.split('/')[0] not in (SHOTS, VIDS, DUPES)})
     if subs:
         step = max(len(subs) // 4, 1)
         for s in subs[::step][:4]:
@@ -2067,7 +2206,11 @@ def show_preview(plan, folder):
     say()
     picks = plan[:: max(len(plan) // 3, 1)][:3]
     for r in picks:
-        say(f'    {st(r["src"][:38], GREY)}  {st("→", ACCENT, bold=True)}  {st(r["dst"], WHITE)}')
+        src = r['src']
+        if len(src) > 38 and '/' in src:  # a merge: which folder, and the name
+            src = f'{src.split("/")[0]}/…/{src.rsplit("/", 1)[-1]}'
+        src = src if len(src) <= 38 else src[:37] + '…'
+        say(f'    {st(src, GREY)}  {st("→", ACCENT, bold=True)}  {st(inner(r["dst"], into), WHITE)}')
 
 
 # =============================================================== the moving parts
@@ -2094,11 +2237,12 @@ def apply_moves(run, only=None, label='Sorting'):
     if meta.get('refuse'):
         raise Problem(f'folders {", ".join(meta["refuse"])} would be too full for this drive. Plan again by month.')
     keep_awake()
-    if only and not any(r['dst'].split('/')[0] == only for r in plan):
+    into = merge_into(meta)
+    in_only = lambda r: inner(r['dst'], into).split('/')[0] == only and '/' in inner(r['dst'], into)
+    if only and not any(in_only(r) for r in plan):
         raise Problem(f'the plan has no folder called {only}. Nothing was changed.')
     state = reconcile(folder, plan, p['journal'])
-    todo = [r for r in plan if state.get(r['id'], 'home') == 'home'
-            and (not only or r['dst'].split('/')[0] == only)]
+    todo = [r for r in plan if state.get(r['id'], 'home') == 'home' and (not only or in_only(r))]
     if not todo:
         return 0, sum(1 for r in plan if state.get(r['id']) not in ('moved', 'skipped'))
     if not os.access(folder, os.W_OK):
@@ -2161,8 +2305,9 @@ def apply_moves(run, only=None, label='Sorting'):
         meta['made_dirs'] = sorted(made)
         save_meta(run, meta)
     # sorting (again): an earlier undo, dates and check no longer cover every file
-    if [meta.pop(k) for k in ('undone', 'undo_kept', 'dates_done', 'verified') if k in meta]:
+    if [meta.pop(k) for k in ('undone', 'undo_kept', 'dates_done', 'verified', 'tidied') if k in meta]:
         save_meta(run, meta)
+    mark_merged(run, meta, folder)  # a merge: earlier runs on those folders cannot be undone on their own now
     side = os.path.join(folder, SIDE, os.path.basename(run))
     os.makedirs(side, exist_ok=True)
     hide(os.path.join(folder, SIDE))
@@ -2304,10 +2449,167 @@ def remove_tree(path):
         shutil.rmtree(path, onerror=gone_ok)
 
 
+def emptied(d):
+    """Nothing left in d but system junk (.DS_Store, ._ files) and voto-sort's own notes (.voto-sort)."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    for x in names:
+        p = os.path.join(d, x)
+        if os.path.islink(p):
+            return False
+        if os.path.isdir(p):
+            if x not in (SIDE,) + OLD_SIDES:
+                return False
+        elif not (x in JUNK or x.startswith('._')):
+            return False
+    return True
+
+
+def what_is_left(top):
+    """The first thing a person would see in a folder that stays ('notes.txt', 'To print/')."""
+    for d, dirs, files in os.walk(top):
+        dirs[:] = sorted(x for x in dirs if x not in (SIDE,) + OLD_SIDES)
+        rel = lambda n: os.path.relpath(os.path.join(d, n), top).replace(os.sep, '/')
+        left = sorted(n for n in files if n not in JUNK and not n.startswith('._'))
+        if left:
+            return rel(left[0])
+        if dirs and not any(os.listdir(os.path.join(d, x)) for x in dirs):
+            return rel(dirs[0]) + '/'
+    return ''
+
+
+def tidy_merge(run):
+    """After a merge has moved everything: remove the folders it emptied, that is the folders files
+    were moved out of and the folders around them, up to each merged folder. Nothing else: a folder
+    that was empty before, or still holds anything (a text file, a hidden file) stays. voto-sort's
+    own notes in them are moved into this run's notes, so undo can put them back.
+    Returns (removed, kept): merged folders removed, and the ones that stay with what is in each."""
+    run, p, meta, plan = load_run(run)
+    m = meta.get('merge')
+    if not m:
+        return [], []
+    state = journal_state(p['journal'])
+    if any(state.get(r['id'], 'home') not in ('moved', 'skipped') for r in plan):
+        return [], []  # not finished: nothing is removed halfway
+    folder = check_folder_ready(run, meta)
+    target = os.path.join(folder, m['into'])
+    cands = set()
+    for r in plan:
+        if state.get(r['id']) != 'moved':
+            continue
+        d = r['src'].rsplit('/', 1)[0] if '/' in r['src'] else ''
+        while d and d not in cands:
+            cands.add(d)
+            if d in m['sources']:
+                break
+            d = d.rsplit('/', 1)[0] if '/' in d else ''
+    tidied, notes = list(meta.get('tidied', [])), meta.setdefault('kept_notes', [])
+    for rel in sorted(cands, key=lambda d: d.count('/'), reverse=True):  # deepest first
+        d = os.path.join(folder, rel)
+        if not os.path.isdir(d) or _inside(target, d) or not emptied(d):
+            continue
+        try:
+            for x in sorted(os.listdir(d)):
+                if x in (SIDE,) + OLD_SIDES and os.path.isdir(os.path.join(d, x)):
+                    keep = os.path.join(SIDE, os.path.basename(run), 'kept', str(len(notes) + 1))
+                    os.makedirs(os.path.dirname(os.path.join(folder, keep)), exist_ok=True)
+                    move_no_overwrite(os.path.join(d, x), os.path.join(folder, keep))
+                    notes.append([f'{rel}/{x}', keep.replace(os.sep, '/')])
+                    save_meta(run, meta)  # noted at once: undo must find them even after a crash
+            for x in os.listdir(d):  # only junk is left (checked above): one by one, never a whole tree
+                try:
+                    os.remove(os.path.join(d, x))
+                except FileNotFoundError:
+                    pass  # FAT on macOS: a ._ file goes with its file
+            os.rmdir(d)  # fails if anything appeared meanwhile: then it simply stays
+        except OSError:
+            continue
+        tidied.append(rel)
+    sync()
+    removed = [s for s in m['sources'] if s in tidied]
+    kept = [(s, what_is_left(os.path.join(folder, s))) for s in m['sources']
+            if os.path.isdir(os.path.join(folder, s)) and not _inside(target, os.path.join(folder, s))]
+    meta['tidied'] = sorted(set(tidied))
+    save_meta(run, meta)
+    return removed, kept
+
+
+def untidy(run, meta, folder):
+    """Undo of a merge: bring back the folders it removed and voto-sort's notes that were in them.
+    Returns what could not be brought back."""
+    failed = []
+    for rel in sorted(meta.get('tidied', []), key=lambda d: d.count('/')):
+        try:
+            os.makedirs(os.path.join(folder, rel), exist_ok=True)
+        except OSError as e:
+            failed.append(f'{rel}/  ({e.strerror or e})')
+    for orig, keep in meta.get('kept_notes', []):
+        src, dst = os.path.join(folder, keep), os.path.join(folder, orig)
+        if not os.path.exists(src):
+            continue  # already back
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            move_no_overwrite(src, dst)
+        except OSError as e:
+            failed.append(f'{orig}  ({e.strerror or e})')
+    return failed
+
+
+def mark_merged(run, meta, folder, on=True):
+    """Earlier runs on the merged folders (a sort of one of them, of a folder around one, or an
+    earlier merge into one of them): their files were moved on by this merge, so their own undo
+    waits until this merge is undone. on=False lifts that again, wherever the drive is now."""
+    m = meta.get('merge')
+    if not m:
+        return
+    name = os.path.basename(run)
+    srcs = [os.path.normpath(os.path.join(folder, s)) for s in m['sources']]
+    mnt = volume_of(folder)[0]
+    for other in all_runs():
+        if os.path.basename(other) == name:
+            continue
+        try:
+            om = load_meta(other)
+            if not on:
+                if om.get('merged_into') == name:
+                    om.pop('merged_into')
+                    save_meta(other, om)
+                continue
+            if om.get('merged_into'):
+                continue  # already waiting for another merge
+            area = om['folder']  # where that run put files
+            if om.get('merge'):
+                area = os.path.normpath(os.path.join(area, om['merge']['into']))
+            if meta.get('drive_id') and om.get('drive_id'):  # the same drive, wherever it is mounted now
+                if om['drive_id'] != meta['drive_id']:
+                    continue
+                area = os.path.normpath(os.path.join(mnt, os.path.relpath(area, om['mountpoint'])))
+            # (own disk, or a run from before 2.1 that kept no drive id: the paths as they are)
+            hit = False
+            for s in srcs:
+                if _inside(area, s):  # that run worked in a merged folder (or in one inside it)
+                    hit = True
+                elif _inside(s, area):  # a folder around a merged one: only if it put files in there
+                    rows = read_csv(run_paths(other)['plan']) if os.path.exists(run_paths(other)['plan']) else []
+                    hit = any(_inside(os.path.join(area, r['dst']), s) for r in rows)
+                if hit:
+                    break
+            if hit:
+                om['merged_into'] = name
+                save_meta(other, om)
+        except (OSError, ValueError, KeyError):
+            continue  # a damaged run folder is not this merge's problem
+
+
 def undo(run):
     """Put every moved file back. A file that is no longer where the sort put it is skipped and
     reported; it never stops the others. Returns the files that could not be put back."""
     run, p, meta, plan = load_run(run)
+    if meta.get('merged_into'):
+        raise Problem(f'these files were merged into another folder later (run {meta["merged_into"]}). '
+                      'Undo that merge first. Nothing was changed.')
     folder = check_folder_ready(run, meta)
     keep_awake()
     # From here on, files still sorted are an undo to finish (or files it had to leave), never
@@ -2337,6 +2639,14 @@ def undo(run):
                     continue
                 if os.path.lexists(src):  # never overwrite
                     left.append(f'{r["dst"]}  (another file is now called {r["src"]})')
+                    continue
+                try:
+                    os.makedirs(os.path.dirname(src), exist_ok=True)  # a merge removed the folders it emptied
+                except OSError as e:
+                    if not os.path.isdir(folder):
+                        raise Problem(f'the drive is gone (unplugged?) after putting back {n:,} files, '
+                                      'all logged. Plug it back in and run undo again to continue.')
+                    left.append(f'{r["dst"]}  (its old folder cannot be made again: {e.strerror or e})')
                     continue
                 fsync_append(j, f'UNDO-START {r["id"]}')
                 try:
@@ -2370,6 +2680,16 @@ def undo(run):
         if len(left) > 10:
             note(f'· … and {len(left) - 10} more')
 
+    # a merge: the folders it removed and the notes that were in them come back
+    notes_left = untidy(run, meta, folder)
+    if notes_left:
+        warn(f'{plural(len(notes_left), "folder")} the merge removed could not be brought back:')
+        for line in notes_left[:8]:
+            note('· ' + line)
+    else:
+        meta.pop('tidied', None)
+        meta.pop('kept_notes', None)
+
     # remove the folders this run made, if nothing else is in them now
     made = meta.get('made_dirs')
     if made is None:  # runs from before 2.1: every folder the plan names
@@ -2387,7 +2707,7 @@ def undo(run):
                 remove_tree(d)
         except OSError:
             kept.append(sub)
-    if not left:  # the run's copy inside the folder is no longer needed
+    if not left and not notes_left:  # the run's copy inside the folder is no longer needed
         for side in (SIDE,) + OLD_SIDES:
             top = os.path.join(folder, side)
             copy = os.path.join(top, os.path.basename(run))
@@ -2400,6 +2720,9 @@ def undo(run):
                 kept.append(side)
         if 'made_dirs' in meta:
             meta['made_dirs'] = sorted(set(kept) & set(made))
+    # Earlier runs on the merged folders can be undone again. Also when this undo had to leave
+    # files: those are not where the earlier runs put them, so their undo only reports them.
+    mark_merged(run, meta, folder, on=False)
     if kept:
         note(f'{plural(len(kept), "empty folder")} could not be removed: '
              + ', '.join(kept[:5]) + (' …' if len(kept) > 5 else ''))
@@ -2556,9 +2879,9 @@ def wizard_plan(run, summary):
         if info['too_full']:
             warn(f'{", ".join(info["too_full"])} would hold too many files for FAT32. Pick another way.')
             continue
-        show_preview(plan, meta['folder'])
+        show_preview(plan, meta['folder'], merge_into(meta))
         say()
-        tf = test_batch_folder(plan)  # None: no folder small enough to try first (e.g. Just rename)
+        tf = test_batch_folder(plan, merge_into(meta))  # None: no folder small enough to try first (e.g. Just rename)
         opts = ([{'label': 'Start with a small test batch', 'desc': 'recommended'}] if tf else []) + [
             {'label': 'Sort everything now'},
             {'label': 'Change the options'},
@@ -2574,9 +2897,10 @@ def wizard_plan(run, summary):
         return plan, tf if pick.startswith('Start') else None
 
 
-def test_batch_folder(plan):
+def test_batch_folder(plan, into=''):
     """A small top folder to sort first and look at. None if there is none smaller than everything."""
-    counts = collections.Counter(r['dst'].split('/')[0] for r in plan if '/' in r['dst'])
+    rel = [inner(r['dst'], into) for r in plan]
+    counts = collections.Counter(d.split('/')[0] for d in rel if '/' in d)
     small = [(c, f) for f, c in counts.items() if f not in (UNKNOWN, DUPES) and c < len(plan)]
     if not small:
         return None
@@ -2587,11 +2911,19 @@ def test_batch_folder(plan):
     return small[-1][1]
 
 
+def show_tidy(removed, kept):
+    if removed:
+        ok(f'Removed {plural(len(removed), "emptied folder")}: ' + ', '.join(removed))
+    for s, what in kept:
+        note(f'{s or "."} stays: there is still something in it ({what or "hidden files"})')
+
+
 def finish_run(run, t0):
     """Dates, verify, and the closing summary."""
     section('Finishing')
     apply_moves(run)  # moves an unplug undid are done again here (nothing to do otherwise)
     set_dates(run)
+    show_tidy(*tidy_merge(run))  # after the dates: a run stopped after this is complete
     bad_files = []
     if confirm('Check every file against its fingerprint?', default=True, extra='recommended'):
         bad_files, h = verify(run)
@@ -2646,12 +2978,70 @@ def unfinished(meta, plan, moved):
     Neither does a run that was undone: see undo_unfinished.)"""
     if meta.get('undone'):
         return False
-    return 0 < moved < len(plan) or (moved == len(plan) and not meta.get('dates_done'))
+    return 0 < moved < len(plan) or (moved == len(plan) and (
+        not meta.get('dates_done') or (meta.get('merge') and 'tidied' not in meta)))  # emptied folders still there
 
 
 def undo_unfinished(meta, moved):
     """An undo stopped halfway, or had to leave files, and nobody said to leave them."""
     return bool(meta.get('undone')) and moved > 0 and not meta.get('undo_kept')
+
+
+def offer_earlier_run(match, t0):
+    """An earlier run here that did not finish? Offers to continue or undo it.
+    Returns True when the person dealt with it (the wizard ends there)."""
+    for run in reversed(all_runs()):
+        try:
+            meta, plan, moved = run_progress(run)
+        except Exception:
+            continue
+        if not plan or not match(meta, run):
+            continue
+        if unfinished(meta, plan, moved):
+            section('Unfinished sorting found')
+            say(f'    {st(f"{moved:,} of {len(plan):,}", WHITE, bold=True)} '
+                f'{st("files were moved in an earlier run on", GREY)} {st(time.strftime("%d %b %H:%M", time.localtime(meta["created"])), WHITE)}')
+            c = choose('What now?', [
+                {'label': 'Continue where it stopped', 'desc': 'recommended'},
+                {'label': 'Undo that run', 'desc': 'everything back as it was'},
+                {'label': 'Leave it and stop'}])
+            if c == 2:
+                raise Quit
+            if c == 1:
+                if not undo(run):
+                    ok('Everything from that run is back where it was.')
+                return True
+            if moved < len(plan):
+                ask_power()
+                apply_moves(run)
+            finish_run(run, t0)
+            return True
+        if undo_unfinished(meta, moved):
+            section('Unfinished undo found')
+            say(f'    {st(plural(moved, "file"), WHITE, bold=True)} '
+                f'{st("from an earlier run on", GREY)} {st(time.strftime("%d %b %H:%M", time.localtime(meta["created"])), WHITE)} '
+                f'{st("not put back yet", GREY)}')
+            c = choose('What now?', [
+                {'label': 'Try the undo again', 'desc': 'recommended'},
+                {'label': 'Leave them as they are', 'desc': 'and sort what is here'},
+                {'label': 'Stop'}])
+            if c == 2:
+                raise Quit
+            if c == 0:
+                if not undo(run):
+                    ok('Everything from that run is back where it was.')
+                return True
+            meta['undo_kept'] = time.time()
+            save_meta(run, meta)
+        break
+    return False
+
+
+def show_drive(folder, mnt, fs):
+    du = shutil.disk_usage(folder)
+    drive = OWN_DISK[0].upper() + OWN_DISK[1:] if is_internal(mnt) else volume_label(mnt)
+    say(f'    {st("Drive ", GREY)}  {st(drive, WHITE)} {st("·", DARK)} {st(fs_name(fs), GREY)} '
+        f'{st("·", DARK)} {st(human(du.free) + " free", GREY)}')
 
 
 def wizard(folder=None):
@@ -2667,58 +3057,13 @@ def wizard(folder=None):
         raise Problem(f'{folder} is not a folder.')
     refuse_libraries(folder)
     mnt, dev, fs = volume_of(folder)
-    du = shutil.disk_usage(folder)
     say()
     say(f'    {st("Folder", GREY)}  {st(folder, WHITE, bold=True)}')
-    drive = OWN_DISK[0].upper() + OWN_DISK[1:] if is_internal(mnt) else volume_label(mnt)
-    say(f'    {st("Drive ", GREY)}  {st(drive, WHITE)} {st("·", DARK)} {st(fs_name(fs), GREY)} '
-        f'{st("·", DARK)} {st(human(du.free) + " free", GREY)}')
+    show_drive(folder, mnt, fs)
 
-    # an earlier run on this folder that did not finish?
     here_id = []  # asked only when needed: it takes a moment on macOS
-    for run in reversed(all_runs()):
-        try:
-            meta, plan, moved = run_progress(run)
-        except Exception:
-            continue
-        if not plan or not same_place(meta, folder, mnt, here_id, run):
-            continue
-        if unfinished(meta, plan, moved):
-            section('Unfinished sorting found')
-            say(f'    {st(f"{moved:,} of {len(plan):,}", WHITE, bold=True)} '
-                f'{st("files were moved in an earlier run on", GREY)} {st(time.strftime("%d %b %H:%M", time.localtime(meta["created"])), WHITE)}')
-            c = choose('What now?', [
-                {'label': 'Continue where it stopped', 'desc': 'recommended'},
-                {'label': 'Undo that run', 'desc': 'everything back as it was'},
-                {'label': 'Leave it and stop'}])
-            if c == 2:
-                raise Quit
-            if c == 1:
-                if not undo(run):
-                    ok('Everything from that run is back where it was.')
-                return
-            if moved < len(plan):
-                apply_moves(run)
-            finish_run(run, t0)
-            return
-        if undo_unfinished(meta, moved):
-            section('Unfinished undo found')
-            say(f'    {st(plural(moved, "file"), WHITE, bold=True)} '
-                f'{st("from an earlier run on", GREY)} {st(time.strftime("%d %b %H:%M", time.localtime(meta["created"])), WHITE)} '
-                f'{st("not put back yet", GREY)}')
-            c = choose('What now?', [
-                {'label': 'Try the undo again', 'desc': 'recommended'},
-                {'label': 'Leave them as they are', 'desc': 'and sort what is here'},
-                {'label': 'Stop'}])
-            if c == 2:
-                raise Quit
-            if c == 0:
-                if not undo(run):
-                    ok('Everything from that run is back where it was.')
-                return
-            meta['undo_kept'] = time.time()
-            save_meta(run, meta)
-        break
+    if offer_earlier_run(lambda meta, run: same_place(meta, folder, mnt, here_id, run), t0):
+        return
 
     media, other, subdirs = list_media(folder)
     if not media:
@@ -2726,12 +3071,29 @@ def wizard(folder=None):
         ok('Nothing to sort here: no photos or videos directly in this folder.')
         if subdirs:
             note('Subfolders: ' + ', '.join(subdirs[:12]) + (' …' if len(subdirs) > 12 else ''))
+            note(f'To sort what is inside them too: voto-sort -m "{folder}"')
         return
     total = sum(file_sizes(folder, media).values())
     say(f'    {st("Found ", GREY)}  {st(plural(len(media), "photo or video", "photos and videos"), WHITE, bold=True)} '
         f'{st("·", DARK)} {st(human(total), GREY)}'
         + (f' {st("·", DARK)} {st(plural(len(subdirs), "subfolder") + " left alone", GREY)}' if subdirs else ''))
+    wizard_sort(t0, folder, mnt, lambda health: scan(folder, health))
 
+
+def ask_power():
+    """Moving many files on battery: a flat battery mid-sort is an abrupt stop. Ask to plug in."""
+    while on_battery():
+        warn(f'The {COMPUTER} is running on battery.')
+        c = choose('Plug it in?', [{'label': 'Plugged in, check again', 'desc': 'recommended'},
+                                   {'label': 'Continue on battery'}, {'label': 'Stop'}])
+        if c == 1:
+            break
+        if c == 2:
+            raise Quit
+
+
+def wizard_sort(t0, folder, mnt, do_scan):
+    """Health check, read, plan, sort, finish. The same for one folder and for a merge."""
     section('Health check')
     health = 'skipped'
     if is_internal(mnt):
@@ -2742,26 +3104,18 @@ def wizard(folder=None):
 
     section('Reading every file')
     note('Read only, nothing is changed')
-    run = scan(folder, health)
+    run = do_scan(health)
     rows = load_scan(run)
     summary = summarize(rows)
     show_summary(summary)
 
     plan, tf = wizard_plan(run, summary)
-
-    while on_battery():
-        warn(f'The {COMPUTER} is running on battery.')
-        c = choose('Plug it in?', [{'label': 'Plugged in, check again', 'desc': 'recommended'},
-                                   {'label': 'Continue on battery'}, {'label': 'Stop'}])
-        if c == 1:
-            break
-        if c == 2:
-            raise Quit
+    ask_power()
 
     section('Sorting')
     if tf:
         moved, left = apply_moves(run, only=tf, label=f'Test: {tf}')
-        shown = open_in_file_manager(os.path.join(folder, tf))
+        shown = open_in_file_manager(os.path.join(folder, merge_into(load_meta(run)), tf))
         ok(f'{plural(moved, "file")} moved into {tf}/' + (f' · opened in {FILE_MANAGER}' if shown else ''))
         c = choose('How does it look?', [
             {'label': 'Looks good, sort the rest'},
@@ -2777,11 +3131,131 @@ def wizard(folder=None):
     finish_run(run, t0)
 
 
+def ask_folders():
+    """Several folders, dragged in one after another (or all at once)."""
+    say(f'  {st("?", ACCENT, bold=True)} {st("Which folders?", WHITE, bold=True)} '
+        f'{st("Drag them into this window, Enter after each, Enter again when done", GREY)}')
+    out = []
+    while True:
+        raw = input(f'  {st("❯", ACCENT, bold=True)} ').strip()
+        if not raw:
+            if out:
+                return out
+            raise Quit
+        out += split_dragged(raw)
+
+
+def split_dragged(raw):
+    """What dragging folders into a Terminal types: one or more paths, quoted or with \\ before spaces."""
+    if WINDOWS:  # Windows Terminal quotes paths that have spaces; backslashes are part of the path
+        return [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', raw)]
+    import shlex
+    try:
+        return [os.path.expanduser(x) for x in shlex.split(raw)]
+    except ValueError:
+        return [os.path.expanduser(raw)]
+
+
+def merge_match(meta, sources, mnt, here_id, run):
+    """Is this an earlier merge of these very folders, on this drive?"""
+    m = meta.get('merge')
+    if not m:
+        return False
+    theirs = sorted(os.path.normcase(os.path.relpath(os.path.join(meta['folder'], s), meta['mountpoint']))
+                    for s in m['sources'])
+    if theirs != sorted(os.path.normcase(os.path.relpath(s, mnt)) for s in sources):
+        return False
+    here = os.path.normpath(os.path.join(mnt, os.path.relpath(meta['folder'], meta['mountpoint'])))
+    return same_place(meta, here, mnt, here_id, run)
+
+
+def wizard_merge(folders=None, into=None):
+    t0 = time.time()
+    banner()
+    if not T.interactive:
+        raise Problem('the guided mode needs a Terminal window. For scripts: voto-sort scan FOLDER FOLDER … --into FOLDER')
+    if not folders:
+        say()
+        folders = ask_folders()
+    named = list(dict.fromkeys(os.path.normpath(os.path.abspath(os.path.expanduser(f))) for f in folders))
+    mnt = volume_of(named[0])[0]
+    say()
+    section('Merging')
+    total = 0
+    for s in named:
+        label = f'    {st(os.path.basename(s) + "/", MINT)}{" " * max(1, 22 - len(os.path.basename(s)))}'
+        if not os.path.isdir(s):
+            say(label + st('not there', AMBER))
+            continue
+        skipped = []
+        media, other = walk_media(s, [''], skipped)
+        total += len(media)
+        say(label + f'{st(f"{len(media):,}", WHITE)} {st("photos and videos", GREY)}'
+            + (f'{st(" · " + plural(len(other), "other file") + " " + verb(len(other), "stays", "stay"), GREY)}'
+               if other else '')
+            + (f'{st(" · left alone: " + ", ".join(skipped[:2]) + (" …" if len(skipped) > 2 else ""), GREY)}'
+               if skipped else ''))
+
+    # an earlier merge of these folders that did not finish? Asked first: it may have removed
+    # them already, or made the folder it merges into (so that one is not new any more)
+    here_id = []
+    if offer_earlier_run(lambda meta, run: merge_match(meta, named, mnt, here_id, run), t0):
+        return
+    setup = merge_setup(folders, into)  # checks the folders before anything is read
+    root = setup['root']
+    sources = [os.path.normpath(os.path.join(root, s)) for s in setup['sources']]
+    mnt, dev, fs = volume_of(root)
+    say(f'    {st("In    ", GREY)}  {st(os.path.commonpath(sources) if len(sources) > 1 else os.path.dirname(sources[0]), WHITE)}')
+    show_drive(root, mnt, fs)
+    if not total:
+        say()
+        ok('Nothing to merge: no photos or videos in these folders.')
+        return
+
+    while into is None:
+        section('Where should they go?')
+        default = default_target(sources)
+        opts = [(default, f'A new folder: {os.path.basename(default)}', 'next to them · recommended')] \
+            if len(sources) > 1 else [(default, f'Into {os.path.basename(default)} itself', 'recommended')]
+        opts += [(s, f'Into {os.path.basename(s)}', 'the others join it') for s in sources if s != default]
+        opts += [(None, 'Somewhere else', 'type a name or drag a folder')]
+        pick = opts[choose('Merge into', [{'label': o[1], 'desc': o[2]} for o in opts])][0]
+        if pick is None:
+            say(f'  {st("?", ACCENT, bold=True)} {st("Folder name, or drag a folder", WHITE, bold=True)}')
+            raw = input(f'  {st("❯", ACCENT, bold=True)} ').strip()
+            if not raw:
+                continue
+            if raw[0] in '\'"' or (not WINDOWS and '\\ ' in raw):  # dragged in: quoted or escaped
+                raw = (split_dragged(raw) or [raw])[0]
+            raw = os.path.expanduser(raw)  # typed: the name as it is, spaces and all
+            pick = raw if os.path.isabs(raw) else os.path.join(os.path.commonpath(sources) if len(sources) > 1
+                                                               else os.path.dirname(sources[0]), raw)
+        try:
+            setup = merge_setup(folders, pick)
+            into = pick
+        except Problem as e:
+            warn(str(e))
+    setup = merge_setup(folders, into)
+    root = setup['root']
+    target = os.path.normpath(os.path.join(root, setup['into']))
+    say(f'    {st("Into  ", GREY)}  {st(target, WHITE, bold=True)}'
+        + (f' {st("· a new folder", GREY)}' if not os.path.isdir(target) else ''))
+    note('Exact duplicates across all of them are found. Folders the merge empties are removed at the end.')
+    wizard_sort(t0, root, mnt, lambda health: scan(root, health, merge=setup))
+
+
 # ======================================================================== CLI
 
 def cmd_scan(a):
     banner()
-    folder = os.path.abspath(os.path.expanduser(a.folder))
+    merge = None
+    if len(a.folder) > 1 or a.into:  # a merge
+        merge = merge_setup(a.folder, a.into)
+        folder = merge['root']
+        note(f'Merging {len(merge["sources"])} folders into '
+             f'{os.path.normpath(os.path.join(folder, merge["into"]))}')
+    else:
+        folder = os.path.abspath(os.path.expanduser(a.folder[0]))
     refuse_libraries(folder)
     health = 'skipped'
     if not a.no_health:
@@ -2791,7 +3265,7 @@ def cmd_scan(a):
             for i in h.issues:
                 note('· ' + i)
             raise Problem('the drive check did not pass. Fix it first (or use --no-health). Nothing was changed.')
-    run = scan(folder, health)
+    run = scan(folder, health, merge=merge)
     show_summary(summarize(load_scan(run)))
     say()
     ok(f'Scan saved: {run}')
@@ -2807,11 +3281,11 @@ def cmd_plan(a):
     plan, info = build_plan(a.run, by=a.by, names=a.names, screenshots=a.screenshots, videos=a.videos,
                             duplicates=a.duplicates, places=places)
     run, p, meta, _ = load_run(a.run)
-    show_preview(plan, meta['folder'])
+    show_preview(plan, meta['folder'], merge_into(meta))
     if info['too_full']:
         raise Problem(f'{", ".join(info["too_full"])} would be too full for FAT32. Try --by month.')
     say()
-    tf = test_batch_folder(plan)
+    tf = test_batch_folder(plan, merge_into(meta))
     note(f'Next: voto-sort apply "{run}"' + (f' --only "{tf}"   (a small test batch)' if tf else ''))
 
 
@@ -2825,6 +3299,7 @@ def cmd_apply(a):
     if left:
         note(f'{left:,} still to go. Next: voto-sort apply "{run}"')
     else:
+        show_tidy(*tidy_merge(run))
         note(f'All moved. Next: voto-sort dates "{run}"')
 
 
@@ -2855,6 +3330,8 @@ def cmd_undo(a):
         run = runs[choose('Undo which run?', opts, default=len(runs) - 1)][0]
     meta, plan, moved = run_progress(run)
     if not moved:
+        if meta.get('merge'):  # stopped before its first move: earlier runs need not wait for it
+            mark_merged(run, meta, meta['folder'], on=False)
         ok('Nothing to undo in that run.')
         return
     where = find_folder(run, meta) or meta['folder']  # the drive may be mounted elsewhere now
@@ -2872,7 +3349,8 @@ def cmd_status(a):
     state = journal_state(p['journal'])
     by = collections.OrderedDict()
     for r in plan:
-        top = r['dst'].split('/')[0] if '/' in r['dst'] else '(renamed in place)'
+        d = inner(r['dst'], merge_into(meta))
+        top = d.split('/')[0] if '/' in d else '(renamed in place)'
         by.setdefault(top, [0, 0])
         by[top][0] += 1
         by[top][1] += state.get(r['id']) == 'moved'
@@ -2896,18 +3374,25 @@ def cmd_runs(a):
         ok('No runs yet.')
         return
     for r, meta, plan, moved in runs:
-        if meta.get('undone'):
+        if meta.get('merged_into'):
+            state = f'merged later · {meta["merged_into"]}'
+        elif meta.get('undone'):
             state = f'undone · {moved:,} not put back' if moved else 'undone'
         else:
             state = ('verified' if meta.get('verified') else 'moved' if plan and moved == len(plan)
                      else f'{moved:,}/{len(plan):,} moved' if plan else 'scanned')
-        say(f'  {st(os.path.basename(r), WHITE, bold=True)}  {st(state, CYAN)}  {st(meta["folder"], GREY)}')
+        where = meta['folder']
+        if meta.get('merge'):
+            where = (', '.join(os.path.basename(os.path.normpath(os.path.join(where, s))) for s in meta['merge']['sources'])
+                     + ' → ' + os.path.normpath(os.path.join(where, meta['merge']['into'])))
+        say(f'  {st(os.path.basename(r), WHITE, bold=True)}  {st(state, CYAN)}  {st(where, GREY)}')
         note(r)
 
 
 def cmd_check(a):
     """photo-sort 1.x compatibility: scan + plan by year."""
     a.no_health = a.no_disk_check
+    a.folder, a.into = [a.folder], None
     run = cmd_scan(a)
     build_plan(run, by=a.by)
     ok('Planned by ' + a.by)
@@ -2922,12 +3407,21 @@ def main(argv=None):
         if not argv or (argv[0] not in COMMANDS and not argv[0].startswith('-')):
             wizard(argv[0] if argv else None)
             return 0
+        if argv[0] in ('-m', '--merge'):
+            mp = argparse.ArgumentParser(prog='voto-sort -m', description='Merge folders (and everything '
+                                         'inside them) into one sorted folder. Guided, like voto-sort FOLDER.')
+            mp.add_argument('folders', nargs='*')
+            mp.add_argument('--into', help='the folder to merge into (default: ask)')
+            a = mp.parse_args(argv[1:])
+            wizard_merge(a.folders, a.into)
+            return 0
         ap = argparse.ArgumentParser(prog='voto-sort', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
         ap.add_argument('--version', action='version', version=f'voto-sort {VERSION}')
         sp = ap.add_subparsers(dest='cmd')
         c = sp.add_parser('scan')
-        c.add_argument('folder')
+        c.add_argument('folder', nargs='+', help='several folders: merge them into one (see --into)')
+        c.add_argument('--into', help='merge: the folder to sort into (default: a new folder Photos next to them)')
         c.add_argument('--no-health', action='store_true')
         c = sp.add_parser('plan')
         c.add_argument('run')
