@@ -729,6 +729,35 @@ class Merge(unittest.TestCase):
                 self.run_tool('undo', run)
                 self.assertEqual(self.files_now(), self.before)
 
+    def test_folders_are_copied_never_moved(self):
+        """macOS does not update a FAT folder's link to its parent when the folder is moved, and the
+        drive check then reports it. Only files are moved; voto-sort's notes folders are copied."""
+        import voto_sort as v
+        from unittest import mock
+        real = v.move_no_overwrite
+
+        def files_only(a, b):
+            self.assertFalse(os.path.isdir(a), f'a folder was moved: {a}')
+            return real(a, b)
+        self.run_tool('scan', *self.sources, '--no-health')
+        run = self.the_run()
+        self.run_tool('plan', run, '--by', 'year')
+        runs = os.path.join(self.home, 'voto-sort-runs')
+        dirs = lambda: sorted(os.path.relpath(d, self.media) for d, _, _ in os.walk(self.media)
+                              if os.sep + '.voto-sort' + os.sep + 'merge-' not in d + os.sep
+                              and not d.endswith(os.sep + '.voto-sort'))
+        before = dirs()
+        with mock.patch.multiple(v, RUNS_HOME=runs, OLD_RUNS_HOME=runs + '-old', move_no_overwrite=files_only,
+                                 keep_awake=lambda: None, say=lambda *a, **k: None):
+            v.apply_moves(run)
+            removed, kept = v.tidy_merge(run)
+            self.assertIn('iphone5', removed)
+            self.assertFalse(os.path.exists(self.sources[0]))
+            v.undo(run)
+        self.assertEqual(self.files_now(), self.before)
+        self.assertEqual(dirs(), before)
+        self.assertTrue(os.path.isfile(os.path.join(self.sources[0], '.voto-sort', 'iphone5-old', 'plan.csv')))
+
     def test_refuses_what_cannot_be_merged(self):
         a, b, c = self.sources
         out = self.run_tool('scan', a, os.path.join(a, 'Screenshots'), '--no-health', code=1)

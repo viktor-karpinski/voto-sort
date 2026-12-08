@@ -64,7 +64,7 @@ try:
 except ImportError:  # optional: the built-in reader below handles JPEG, HEIC, PNG, TIFF
     Image = None
 
-VERSION = '2.2'
+VERSION = '2.2.1'
 try:
     START_CWD = os.getcwd()  # where the Terminal was when voto-sort started
 except OSError:
@@ -2513,11 +2513,14 @@ def tidy_merge(run):
         try:
             for x in sorted(os.listdir(d)):
                 if x in (SIDE,) + OLD_SIDES and os.path.isdir(os.path.join(d, x)):
-                    keep = os.path.join(SIDE, os.path.basename(run), 'kept', str(len(notes) + 1))
-                    os.makedirs(os.path.dirname(os.path.join(folder, keep)), exist_ok=True)
-                    move_no_overwrite(os.path.join(d, x), os.path.join(folder, keep))
+                    k = len(notes) + 1
+                    while os.path.lexists(os.path.join(folder, SIDE, os.path.basename(run), 'kept', str(k))):
+                        k += 1  # a copy left by a run that stopped halfway
+                    keep = os.path.join(SIDE, os.path.basename(run), 'kept', str(k))
+                    copy_notes(os.path.join(d, x), os.path.join(folder, keep))
                     notes.append([f'{rel}/{x}', keep.replace(os.sep, '/')])
                     save_meta(run, meta)  # noted at once: undo must find them even after a crash
+                    remove_tree(os.path.join(d, x))
             for x in os.listdir(d):  # only junk is left (checked above): one by one, never a whole tree
                 try:
                     os.remove(os.path.join(d, x))
@@ -2536,6 +2539,19 @@ def tidy_merge(run):
     return removed, kept
 
 
+def copy_notes(src, dst):
+    """Copy a notes folder (.voto-sort: a few small files). Copied, never moved: macOS does not update
+    a FAT folder's link to its parent when the folder moves, and the drive check then reports it."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copytree(src, dst)
+    for d, dirs, files in os.walk(src):
+        for n in files:
+            a = os.path.join(d, n)
+            b = os.path.join(dst, os.path.relpath(a, src))
+            if not os.path.isfile(b) or os.path.getsize(b) != os.path.getsize(a):
+                raise OSError(f'copying {a} did not work')
+
+
 def untidy(run, meta, folder):
     """Undo of a merge: bring back the folders it removed and voto-sort's notes that were in them.
     Returns what could not be brought back."""
@@ -2550,8 +2566,9 @@ def untidy(run, meta, folder):
         if not os.path.exists(src):
             continue  # already back
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            move_no_overwrite(src, dst)
+            if not os.path.lexists(dst):  # there already: a copy-back that was cut off before cleaning up
+                copy_notes(src, dst)
+            remove_tree(src)
         except OSError as e:
             failed.append(f'{orig}  ({e.strerror or e})')
     return failed
