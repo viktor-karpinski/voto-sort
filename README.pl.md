@@ -4,7 +4,7 @@
 
 Zdjęcia z telefonu z powrotem w kolejności, w jakiej powstały.
 
-macOS · Linux · Windows · jeden plik · bez zależności &nbsp; [![test](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml/badge.svg)](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml)
+macOS | Linux | Windows &nbsp; [![test](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml/badge.svg)](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml)
 
 <img src="docs/scan.svg" alt="voto-sort czyta folder: sprawdzanie dysku, pasek postępu, zdjęcia na rok">
 
@@ -55,7 +55,7 @@ Opróżnione foldery są na końcu usuwane. Cała reszta zostaje bez zmian.
 
 ## Instalacja
 
-macOS · Linux
+macOS | Linux
 
 ```bash
 install -m 755 voto_sort.py ~/.local/bin/voto-sort

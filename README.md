@@ -4,7 +4,7 @@ English · [Deutsch](README.de.md) · [Polski](README.pl.md) · [Slovenčina](RE
 
 Your phone photos, back in the order you took them.
 
-macOS · Linux · Windows · one file · no dependencies &nbsp; [![test](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml/badge.svg)](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml)
+macOS | Linux | Windows &nbsp; [![test](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml/badge.svg)](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml)
 
 <img src="docs/scan.svg" alt="voto-sort reading a folder: drive check, progress bar, photos per year">
 
@@ -55,7 +55,7 @@ The emptied folders are removed at the end. Anything else is left alone.
 
 ## Install
 
-macOS · Linux
+macOS | Linux
 
 ```bash
 install -m 755 voto_sort.py ~/.local/bin/voto-sort

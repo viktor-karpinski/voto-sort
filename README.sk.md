@@ -4,7 +4,7 @@
 
 Fotky z mobilu znova v poradí, v akom vznikli.
 
-macOS · Linux · Windows · jeden súbor · bez závislostí &nbsp; [![test](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml/badge.svg)](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml)
+macOS | Linux | Windows &nbsp; [![test](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml/badge.svg)](https://github.com/viktor-karpinski/voto-sort/actions/workflows/test.yml)
 
 <img src="docs/scan.svg" alt="voto-sort číta priečinok: kontrola disku, priebeh, fotky podľa rokov">
 
@@ -55,7 +55,7 @@ Vyprázdnené priečinky sa na konci odstránia. Všetko ostatné ostane, ako je
 
 ## Inštalácia
 
-macOS · Linux
+macOS | Linux
 
 ```bash
 install -m 755 voto_sort.py ~/.local/bin/voto-sort
